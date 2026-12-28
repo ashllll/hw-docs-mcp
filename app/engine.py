@@ -7,7 +7,7 @@ Upgrades over v1.0 (Phases 1–4 integrated, 100% backward-compatible with exist
            untruncated hierarchical `doc_toc` table, header-preserving CSV/Markdown structured chunking,
            deterministic Contextual Retrieval headers (`ctx_header`), and dual FTS5 (`unicode61`/`simple` + `trigram`) RRF.
 - Phase 2: High-DPI schematic/pinout ROI cropping (`render_region_png`, bbox/quadrant/focus_query + highlight overlay),
-           disk-backed PNG render cache, automatic same-device Silicon Errata cross-linking (`errata_warnings`),
+           filesystem-backed PNG render cache, automatic same-device Silicon Errata cross-linking (`errata_warnings`),
            and lock-free concurrent WAL reads (write lock scoped strictly to mutations).
 - Phase 3: Lazy ONNX CPU OCR (`RapidOCR`) for pinout images & scanned PDFs, CMSIS-SVD `.svd` structured register/bitfield
            indexing (`svd_registers` + `lookup_register`), and KiCad `.kicad_sch`/`.kicad_sym` S-expression netlist/pin parser.
@@ -273,13 +273,17 @@ def now_iso() -> str:
 
 
 def slugify(text: str, fallback: str = "general") -> str:
-    s = (text or "").strip().lower()
+    s = (text or "").replace("\x00", "").strip().lower()
     s = s.replace("_", "-").replace(" ", "-").replace(".", "-").replace("/", "-")
     s = SLUG_CLEAN_RE.sub("-", s)
     s = MULTI_DASH_RE.sub("-", s).strip("-")
     if not s:
         return fallback
     return s[:64].strip("-") or fallback
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def file_sha256(path: str) -> str:
@@ -909,7 +913,7 @@ def _quote_fts_term(term: str) -> str:
 
 
 def build_hybrid_fts_queries(raw_query: str, use_jieba: bool = False) -> dict[str, Any]:
-    q = (raw_query or "").strip()
+    q = (raw_query or "").replace("\x00", "").strip()
     if not q:
         return {"fts_strict": "", "fts_relaxed": "", "tri_query": "", "short_cjk_terms": [], "raw_terms": []}
 
@@ -935,7 +939,7 @@ def build_hybrid_fts_queries(raw_query: str, use_jieba: bool = False) -> dict[st
 
         if jb is not None and is_pure_cjk:
             segs = [s.strip() for s in jb.cut(clean) if s.strip()] or [clean]
-            if len(clean) == 1:
+            if len(clean) <= 2:
                 short_cjk_terms.append(clean)
             if len(segs) == 1:
                 strict_clauses.append(_quote_fts_term(segs[0]))
@@ -1047,6 +1051,14 @@ def _parse_svd_int(val: str | None, default: int = 0) -> int:
         return default
 
 
+def _norm_svd_access(acc: Any, default: str = "") -> str:
+    if acc is None:
+        return default
+    val = getattr(acc, "value", acc)
+    s = str(val).strip() if val is not None else ""
+    return s or default
+
+
 def get_svd_parser_name() -> str:
     try:
         import cmsis_svd.parser  # type: ignore[import-not-found]
@@ -1089,7 +1101,7 @@ def parse_cmsis_svd_file(path: str) -> tuple[str, list[dict[str, Any]], str]:
                 r_name = getattr(reg, "name", "") or ""
                 r_off = int(getattr(reg, "address_offset", 0) or 0)
                 r_size = int(getattr(reg, "size", 32) or 32)
-                r_acc = str(getattr(reg, "access", "") or "")
+                r_acc = _norm_svd_access(getattr(reg, "access", None))
                 r_rst = int(getattr(reg, "reset_value", 0) or 0)
                 r_desc = " ".join(str(getattr(reg, "description", "") or "").split())
                 fields_out = []
@@ -1103,7 +1115,7 @@ def parse_cmsis_svd_file(path: str) -> tuple[str, list[dict[str, Any]], str]:
                             "bits": f"[{msb}:{lsb}]" if msb != lsb else f"[{lsb}]",
                             "lsb": lsb,
                             "msb": msb,
-                            "access": str(getattr(fld, "access", "") or r_acc),
+                            "access": _norm_svd_access(getattr(fld, "access", None), default=r_acc),
                             "description": " ".join(str(getattr(fld, "description", "") or "").split()),
                         }
                     )
@@ -1141,7 +1153,7 @@ def parse_cmsis_svd_file(path: str) -> tuple[str, list[dict[str, Any]], str]:
                             r_name = getattr(reg, "name", "")
                             r_off = int(getattr(reg, "address_offset", 0) or 0)
                             r_size = int(getattr(reg, "size", 32) or 32)
-                            r_acc = str(getattr(reg, "access", "") or "")
+                            r_acc = _norm_svd_access(getattr(reg, "access", None))
                             r_rst = int(getattr(reg, "reset_value", 0) or 0)
                             r_desc = " ".join(str(getattr(reg, "description", "") or "").split())
                             fields_out = []
@@ -1154,7 +1166,7 @@ def parse_cmsis_svd_file(path: str) -> tuple[str, list[dict[str, Any]], str]:
                                         "bits": f"[{msb}:{lsb}]" if msb != lsb else f"[{lsb}]",
                                         "lsb": lsb,
                                         "msb": msb,
-                                        "access": str(getattr(fld, "access", "") or r_acc),
+                                        "access": _norm_svd_access(getattr(fld, "access", None), default=r_acc),
                                         "description": " ".join(str(getattr(fld, "description", "") or "").split()),
                                     }
                                 )
@@ -2245,10 +2257,11 @@ class HardwareDocsEngine:
         ext = os.path.splitext(orig_filename)[1].lower()
         stem = os.path.splitext(orig_filename)[0]
         toc_text = " ".join(t["title"] for t in toc[:30])
-        header_blob = f"{orig_filename}\n{stem}\n{title}\n{toc_text}"
+        name_title_blob = f"{orig_filename}\n{stem}\n{title}"
+        header_blob = f"{name_title_blob}\n{toc_text}"
         full_blob = f"{header_blob}\n{front_text[:4000]}"
 
-        # 1. Doc type & version
+        # 1. Doc type & version (check filename/title first so chapter words like '引脚' don't hijack a Datasheet)
         if ext == ".svd":
             doc_type = "svd"
         elif ext == ".kicad_sch":
@@ -2258,9 +2271,15 @@ class HardwareDocsEngine:
         else:
             doc_type = "doc"
             for dtype, pat in DOC_TYPE_RULES:
-                if pat.search(header_blob) or pat.search(front_text[:1200]):
+                if pat.search(name_title_blob):
                     doc_type = dtype
                     break
+            if doc_type == "doc":
+                body_probe = f"{toc_text}\n{front_text[:1200]}"
+                for dtype, pat in DOC_TYPE_RULES:
+                    if pat.search(body_probe):
+                        doc_type = dtype
+                        break
 
         vm = VERSION_RE.search(stem) or VERSION_RE.search(title) or VERSION_RE.search(front_text[:800])
         version = ""
@@ -3027,6 +3046,7 @@ class HardwareDocsEngine:
                     {
                         "doc_id": d["doc_id"],
                         "filename": d["filename"],
+                        "ext": d["ext"],
                         "doc_type": d["doc_type"],
                         "version": d["version"],
                         "total_pages": d["total_pages"],
@@ -3080,17 +3100,26 @@ class HardwareDocsEngine:
         return cat
 
     def get_card(self, device: str) -> dict[str, Any] | None:
-        dev_slug = slugify(device)
+        clean_dev = (device or "").replace("\x00", "").strip()
+        if not clean_dev:
+            return None
+        dev_slug = slugify(clean_dev, fallback="")
         con = self._conn()
         try:
-            docs = con.execute(
-                "SELECT * FROM documents WHERE device = ? ORDER BY ingested_at DESC",
-                (dev_slug,),
-            ).fetchall()
+            docs = (
+                con.execute(
+                    "SELECT * FROM documents WHERE device = ? ORDER BY ingested_at DESC",
+                    (dev_slug,),
+                ).fetchall()
+                if dev_slug
+                else []
+            )
             if not docs:
+                slug_pat = f"%{_escape_like(dev_slug or clean_dev)}%"
+                raw_pat = f"%{_escape_like(clean_dev)}%"
                 docs = con.execute(
-                    "SELECT * FROM documents WHERE device LIKE ? OR aliases_json LIKE ? ORDER BY ingested_at DESC",
-                    (f"%{dev_slug}%", f"%{device}%"),
+                    "SELECT * FROM documents WHERE device LIKE ? ESCAPE '\\' OR aliases_json LIKE ? ESCAPE '\\' ORDER BY ingested_at DESC",
+                    (slug_pat, raw_pat),
                 ).fetchall()
         finally:
             con.close()
@@ -3113,6 +3142,7 @@ class HardwareDocsEngine:
                 {
                     "doc_id": d["doc_id"],
                     "filename": d["filename"],
+                    "ext": d["ext"],
                     "doc_type": d["doc_type"],
                     "version": d["version"],
                     "total_pages": d["total_pages"],
@@ -3196,22 +3226,32 @@ class HardwareDocsEngine:
         limit: int = 20,
     ) -> dict[str, Any]:
         """Deterministic CMSIS-SVD register & bitfield lookup (zero hallucination on bit offsets/reset values)."""
-        dev_slug = slugify(device)
+        dev_slug = slugify(device, fallback="")
+        if not dev_slug:
+            return {"device": "", "count": 0, "peripherals": [], "registers": []}
         limit = max(1, min(int(limit), 100))
         con = self._conn()
         try:
-            clauses = ["(device = ? OR device LIKE ?)"]
-            params: list[Any] = [dev_slug, f"%{dev_slug}%"]
-            if peripheral:
+            dev_pat = f"%{_escape_like(dev_slug)}%"
+            clauses = ["(device = ? OR device LIKE ? ESCAPE '\\')"]
+            params: list[Any] = [dev_slug, dev_pat]
+            if peripheral and peripheral.replace("\x00", "").strip():
                 clauses.append("UPPER(peripheral) = UPPER(?)")
-                params.append(peripheral.strip())
-            if register:
-                clauses.append("(UPPER(reg_name) = UPPER(?) OR UPPER(reg_name) LIKE UPPER(?))")
-                params.extend([register.strip(), f"%{register.strip()}%"])
-            if query:
-                q_pat = f"%{query.strip()}%"
-                clauses.append("(reg_name LIKE ? OR description LIKE ? OR fields_json LIKE ? OR abs_address LIKE ?)")
-                params.extend([q_pat, q_pat, q_pat, q_pat])
+                params.append(peripheral.replace("\x00", "").strip())
+            if register and register.replace("\x00", "").strip():
+                reg_clean = register.replace("\x00", "").strip()
+                clauses.append("(UPPER(reg_name) = UPPER(?) OR UPPER(reg_name) LIKE UPPER(?) ESCAPE '\\')")
+                params.extend([reg_clean, f"%{_escape_like(reg_clean)}%"])
+            if query and query.replace("\x00", "").strip():
+                q_clean = query.replace("\x00", "").strip()
+                q_pat = f"%{_escape_like(q_clean)}%"
+                clauses.append(
+                    "(peripheral LIKE ? ESCAPE '\\' OR reg_name LIKE ? ESCAPE '\\' "
+                    "OR description LIKE ? ESCAPE '\\' OR fields_json LIKE ? ESCAPE '\\' "
+                    "OR abs_address LIKE ? ESCAPE '\\' OR address_offset LIKE ? ESCAPE '\\' "
+                    "OR reset_value LIKE ? ESCAPE '\\' OR access LIKE ? ESCAPE '\\')"
+                )
+                params.extend([q_pat] * 8)
 
             params.append(limit)
             rows = con.execute(
@@ -3227,12 +3267,12 @@ class HardwareDocsEngine:
             ).fetchall()
 
             periph_summary = []
-            if not rows and not peripheral and not register and not query:
+            if not rows and not (peripheral and peripheral.strip()) and not (register and register.strip()) and not (query and query.strip()):
                 periph_summary = [
                     dict(r)
                     for r in con.execute(
-                        "SELECT peripheral, base_address, COUNT(*) AS register_count FROM svd_registers WHERE device LIKE ? GROUP BY peripheral ORDER BY peripheral",
-                        (f"%{dev_slug}%",),
+                        "SELECT peripheral, base_address, COUNT(*) AS register_count FROM svd_registers WHERE device LIKE ? ESCAPE '\\' GROUP BY peripheral ORDER BY peripheral",
+                        (dev_pat,),
                     ).fetchall()
                 ]
         finally:
@@ -3474,11 +3514,13 @@ class HardwareDocsEngine:
         version: str | None = None,
         include_errata: bool = True,
     ) -> list[dict[str, Any]]:
-        q = (query or "").strip()
+        q = (query or "").replace("\x00", "").strip()
         if not q:
             return []
         limit = max(1, min(int(limit), 50))
-        dev_slug = slugify(device) if device else None
+        dev_slug = slugify(device, fallback="") if device else None
+        if device and not dev_slug:
+            return []
         use_jieba_q = (not self._simple_fts_available) and self._jieba_available
         plan = build_hybrid_fts_queries(q, use_jieba=use_jieba_q)
         pool_k = min(max(limit * 4, 30), 120)
@@ -3550,16 +3592,16 @@ class HardwareDocsEngine:
             if short_cjk and not self._simple_fts_available:
                 # Native Chinese datasheets won't match 1-2 char CJK substrings in unicode61/trigram;
                 # run a scoped LIKE leg so native Chinese hits rank alongside (and above) English synonym hits!
-                cjk_clauses = ["(pm.content LIKE ? OR pm.ctx_header LIKE ?)" for _ in short_cjk]
+                cjk_clauses = ["(pm.content LIKE ? ESCAPE '\\' OR pm.ctx_header LIKE ? ESCAPE '\\')" for _ in short_cjk]
                 cjk_params: list[Any] = []
                 for t in short_cjk:
-                    pat = f"%{t}%"
+                    pat = f"%{_escape_like(t)}%"
                     cjk_params.extend([pat, pat])
                 for raw_tok in plan["raw_terms"]:
                     clean_tok = raw_tok.replace('"', "").strip()
                     if clean_tok and clean_tok not in short_cjk and _ANCHOR_TOKEN_RE.search(clean_tok):
-                        pat = f"%{clean_tok}%"
-                        cjk_clauses.append("(pm.content LIKE ? OR pm.ctx_header LIKE ? OR d.device LIKE ?)")
+                        pat = f"%{_escape_like(clean_tok)}%"
+                        cjk_clauses.append("(pm.content LIKE ? ESCAPE '\\' OR pm.ctx_header LIKE ? ESCAPE '\\' OR d.device LIKE ? ESCAPE '\\')")
                         cjk_params.extend([pat, pat, pat])
                 if category:
                     cjk_clauses.append("d.category = ?")
@@ -3642,16 +3684,16 @@ class HardwareDocsEngine:
 
             # Fallback LIKE search for pure 1–2 char tokens not covered by synonyms
             if not results:
-                terms = [t.replace('"', "") for t in plan["raw_terms"] if t.replace('"', "")]
+                terms = [t.replace('"', "").strip() for t in plan["raw_terms"] if t.replace('"', "").strip()]
                 if not terms:
                     return []
                 like_clauses = [
-                    "(pm.content LIKE ? OR pm.ctx_header LIKE ? OR d.filename LIKE ? OR d.device LIKE ?)"
+                    "(pm.content LIKE ? ESCAPE '\\' OR pm.ctx_header LIKE ? ESCAPE '\\' OR d.filename LIKE ? ESCAPE '\\' OR d.device LIKE ? ESCAPE '\\')"
                     for _ in terms
                 ]
                 lparams: list[Any] = []
                 for t in terms:
-                    pat = f"%{t}%"
+                    pat = f"%{_escape_like(t)}%"
                     lparams.extend([pat, pat, pat, pat])
                 if category:
                     like_clauses.append("d.category = ?")
@@ -3788,11 +3830,56 @@ class HardwareDocsEngine:
             out["errata_warnings"] = errata_warnings
         return out
 
-    # ---------- Phase 2: Disk-Cached Rendering & High-DPI Schematic ROI Cropping ----------
+    # ---------- Phase 2: File-Cached Rendering & High-DPI Schematic ROI Cropping ----------
 
     def render_page_png(self, doc_id: str, page: int, dpi: int = 150) -> bytes | None:
         res = self.render_region_png(doc_id=doc_id, page=page, dpi=dpi)
         return res["png_bytes"] if res else None
+
+    @staticmethod
+    def _validate_roi_params(
+        quadrant: str | None,
+        bbox: list[float] | tuple[float, float, float, float] | None,
+    ) -> tuple[str, list[float] | None]:
+        q_key = ""
+        if quadrant is not None and str(quadrant).strip() != "":
+            q_key = str(quadrant).strip().upper()
+            if q_key not in QUADRANT_BBOXES:
+                raise ValueError(
+                    f"Invalid quadrant '{quadrant}'; expected one of {list(QUADRANT_BBOXES)}"
+                )
+
+        b_key: list[float] | None = None
+        if bbox is not None:
+            if isinstance(bbox, (str, bytes, dict, bool)) or not hasattr(bbox, "__len__") or len(bbox) != 4:
+                raise ValueError(
+                    "Invalid bbox; expected 4 finite numbers [x0, y0, x1, y1] in [0.0, 1.0]"
+                )
+            vals: list[float] = []
+            for item in bbox:
+                if isinstance(item, bool):
+                    raise ValueError("Invalid bbox element: boolean is not allowed")
+                try:
+                    fv = float(item)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("Invalid bbox; all 4 coordinates must be numbers") from exc
+                if not math.isfinite(fv):
+                    raise ValueError("Invalid bbox; all 4 coordinates must be finite numbers")
+                vals.append(fv)
+            x0, y0, x1, y1 = vals
+            if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+                raise ValueError(
+                    "Invalid bbox; required 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0"
+                )
+            b_key = [round(v, 4) for v in vals]
+            # Guard against rounding collapse on tiny sub-0.0001 intervals
+            if b_key[2] <= b_key[0]:
+                b_key[2] = min(1.0, round(x1, 6))
+                b_key[0] = max(0.0, round(x0, 6))
+            if b_key[3] <= b_key[1]:
+                b_key[3] = min(1.0, round(y1, 6))
+                b_key[1] = max(0.0, round(y0, 6))
+        return q_key, b_key
 
     def render_region_png(
         self,
@@ -3807,12 +3894,20 @@ class HardwareDocsEngine:
     ) -> dict[str, Any] | None:
         """
         Render either a full page or a high-DPI Region-of-Interest (ROI) crop for schematics/pinouts:
-        - `bbox`: normalized `[x0, y0, x1, y1]` in `[0.0, 1.0]`
+        - `bbox`: normalized `[x0, y0, x1, y1]` with `0.0 <= x0 < x1 <= 1.0` and `0.0 <= y0 < y1 <= 1.0`
         - `quadrant`: `"TL"|"TR"|"BL"|"BR"|"TOP"|"BOTTOM"|"LEFT"|"RIGHT"|"CENTER"` (includes 6% border overlap)
-        - `focus_query`: locates text on vector PDF page and auto-centers a 32%x32% high-DPI window around it
+        - `focus_query`: locates text on vector PDF page and auto-centers a 36%x36% high-DPI window around it
         - `highlight_query`: draws translucent amber highlight boxes over matched net/pin labels
         - Clamps effective DPI so neither pixel side exceeds `MAX_RENDER_SIDE_PX` (prevents 10MB Base64 API errors).
         """
+        q_key, b_key = self._validate_roi_params(quadrant, bbox)
+        if isinstance(page, bool):
+            raise ValueError("Invalid page number")
+        try:
+            page_num = int(page)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid page '{page}'") from exc
+
         con = self._conn()
         try:
             doc = con.execute(
@@ -3823,17 +3918,17 @@ class HardwareDocsEngine:
             con.close()
         if not doc:
             return None
+        if page_num < 1 or page_num > int(doc["total_pages"]):
+            return None
         full = os.path.join(self.docs_dir, doc["rel_path"])
         if not os.path.isfile(full):
             return None
 
+        dpi = max(72, min(int(dpi), 600))
         ext = doc["ext"].lower()
         if ext in IMAGE_EXTS:
-            q_key = (quadrant or "").strip().upper()
-            b_key = [round(float(x), 4) for x in bbox[:4]] if (bbox and len(bbox) >= 4) else None
             if b_key is not None:
-                nx0, ny0, nx1, ny1 = min(b_key[0], b_key[2]), min(b_key[1], b_key[3]), max(b_key[0], b_key[2]), max(b_key[1], b_key[3])
-                norm_box = [max(0.0, nx0), max(0.0, ny0), min(1.0, max(nx0 + 0.05, nx1)), min(1.0, max(ny0 + 0.05, ny1))]
+                norm_box = list(b_key)
             elif q_key in QUADRANT_BBOXES:
                 norm_box = list(QUADRANT_BBOXES[q_key])
             else:
@@ -3848,7 +3943,9 @@ class HardwareDocsEngine:
                     with fitz.open(full) as img_doc:
                         p0 = img_doc[0]
                         iw, ih = float(p0.rect.width), float(p0.rect.height)
-                        clip_r = fitz.Rect(norm_box[0] * iw, norm_box[1] * ih, norm_box[2] * iw, norm_box[3] * ih)
+                        cx0, cy0 = norm_box[0] * iw, norm_box[1] * ih
+                        cx1, cy1 = max(cx0 + 1.0, norm_box[2] * iw), max(cy0 + 1.0, norm_box[3] * ih)
+                        clip_r = fitz.Rect(cx0, cy0, min(iw, cx1), min(ih, cy1))
                         scale = min(1.0, MAX_RENDER_SIDE_PX / max(clip_r.width, clip_r.height, 1.0))
                         pix = p0.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip_r)
                         png_out = pix.tobytes("png")
@@ -3861,7 +3958,10 @@ class HardwareDocsEngine:
                     from PIL import Image as _PILImage
                     with _PILImage.open(full) as im:
                         iw_i, ih_i = im.size
-                        crop_im = im.crop((int(norm_box[0] * iw_i), int(norm_box[1] * ih_i), int(norm_box[2] * iw_i), int(norm_box[3] * ih_i)))
+                        px0, py0 = int(norm_box[0] * iw_i), int(norm_box[1] * ih_i)
+                        px1 = min(iw_i, max(px0 + 1, int(round(norm_box[2] * iw_i))))
+                        py1 = min(ih_i, max(py0 + 1, int(round(norm_box[3] * ih_i))))
+                        crop_im = im.crop((px0, py0, px1, py1))
                         if max(crop_im.size) > MAX_RENDER_SIDE_PX:
                             crop_im.thumbnail((MAX_RENDER_SIDE_PX, MAX_RENDER_SIDE_PX))
                         buf = _io.BytesIO()
@@ -3876,7 +3976,7 @@ class HardwareDocsEngine:
                 "doc_id": doc_id,
                 "device": doc["device"],
                 "filename": doc["filename"],
-                "page": 1,
+                "page": page_num,
                 "requested_dpi": dpi,
                 "effective_dpi": dpi,
                 "normalized_bbox": [round(x, 4) for x in norm_box],
@@ -3890,14 +3990,10 @@ class HardwareDocsEngine:
 
         if ext != ".pdf" or fitz is None:
             return None
-        if page < 1 or page > int(doc["total_pages"]):
-            return None
 
-        dpi = max(72, min(int(dpi), 600))
-        q_key = (quadrant or "").strip().upper()
+        page = page_num
         f_key = (focus_query or "").strip()
         h_key = (highlight_query or f_key or "").strip()
-        b_key = [round(float(x), 4) for x in bbox[:4]] if (bbox and len(bbox) >= 4) else None
 
         cache_sig = hashlib.sha256(
             json.dumps(
@@ -3927,10 +4023,6 @@ class HardwareDocsEngine:
 
             if b_key is not None:
                 nx0, ny0, nx1, ny1 = b_key
-                if nx1 < nx0:
-                    nx0, nx1 = nx1, nx0
-                if ny1 < ny0:
-                    ny0, ny1 = ny1, ny0
                 pad = max(0.0, float(pad_ratio)) if (nx1 - nx0 < 0.99 or ny1 - ny0 < 0.99) else 0.0
                 norm_box = [
                     max(0.0, nx0 - pad),
@@ -4019,7 +4111,7 @@ class HardwareDocsEngine:
     def reclassify(self, doc_id: str, new_category: str, new_device: str) -> dict[str, Any] | None:
         if new_category not in CATEGORIES:
             raise ValueError(f"Invalid category '{new_category}', expected one of {CATEGORIES}")
-        target_dev = slugify(new_device)
+        target_dev = slugify(new_device, fallback="")
         if not target_dev:
             raise ValueError("new_device cannot be empty")
 
@@ -4037,7 +4129,13 @@ class HardwareDocsEngine:
                 if not os.path.isfile(old_abs):
                     raise FileNotFoundError("Source document missing on disk")
                 if old_cat == new_category and old_dev == target_dev:
-                    return dict(doc)
+                    return {
+                        "ok": True,
+                        "doc_id": doc_id,
+                        "old": f"{old_cat}/{old_dev}",
+                        "new": f"{old_cat}/{old_dev}/{old_fname}",
+                        "unchanged": True,
+                    }
 
                 prefix = f"{old_dev}-"
                 cand_name = f"{target_dev}-{old_fname[len(prefix):]}" if old_fname.startswith(prefix) else old_fname
@@ -4102,12 +4200,35 @@ class HardwareDocsEngine:
                     "UPDATE pages_vec_blob SET device = ?, category = ? WHERE doc_id = ?",
                     (target_dev, new_category, doc_id),
                 )
-                if self._sqlite_vec_available and self._embedder.enabled:
-                    self._index_vectors_for_doc(con, doc_id, target_dev, new_category, doc["doc_type"], vec_inputs)
+                if self._sqlite_vec_available:
+                    if self._embedder.enabled:
+                        self._index_vectors_for_doc(con, doc_id, target_dev, new_category, doc["doc_type"], vec_inputs)
+                    else:
+                        try:
+                            exists = con.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pages_vec'"
+                            ).fetchone()
+                            if exists:
+                                con.execute(
+                                    "DELETE FROM pages_vec WHERE rowid IN (SELECT rowid FROM pages_vec WHERE doc_id = ?)",
+                                    (doc_id,),
+                                )
+                                blob_rows = con.execute(
+                                    "SELECT page, embedding FROM pages_vec_blob WHERE doc_id = ?",
+                                    (doc_id,),
+                                ).fetchall()
+                                for br in blob_rows:
+                                    con.execute(
+                                        "INSERT INTO pages_vec (doc_id, page, device, category, doc_type, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+                                        (doc_id, int(br["page"]), target_dev, new_category, doc["doc_type"], br["embedding"]),
+                                    )
+                        except Exception:
+                            pass
                 con.commit()
             finally:
                 con.close()
 
+            self._invalidate_render_cache(doc_id)
             self._rebuild_device_card(old_cat, old_dev)
             self._rebuild_device_card(new_category, target_dev)
             self._rebuild_catalog()

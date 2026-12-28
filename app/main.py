@@ -254,15 +254,17 @@ def api_registers(
     peripheral: str | None = Query(default=None),
     register: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    query: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
 ):
-    return engine.lookup_register(device=device, peripheral=peripheral, register=register, query=q, limit=limit)
+    eff_q = q if q is not None else query
+    return engine.lookup_register(device=device, peripheral=peripheral, register=register, query=eff_q, limit=limit)
 
 
 @app.get("/api/search")
 def api_search(
     request: Request,
-    q: str = Query(..., min_length=1),
+    q: str = Query(default=""),
     category: str | None = Query(default=None),
     device: str | None = Query(default=None),
     doc_type: str | None = Query(default=None),
@@ -318,28 +320,38 @@ def api_doc_region_png(
     bbox: str | None = Query(default=None, description="Comma-separated normalized x0,y0,x1,y1 in [0..1]"),
     quadrant: str | None = Query(default=None),
     focus: str | None = Query(default=None),
+    focus_query: str | None = Query(default=None),
     highlight: str | None = Query(default=None),
+    highlight_query: str | None = Query(default=None),
     dpi: int = Query(default=350, ge=72, le=600),
 ):
     parsed_bbox: list[float] | None = None
-    if bbox:
+    if bbox is not None and bbox.strip() != "":
         try:
             vals = [float(x.strip()) for x in bbox.split(",")]
             if len(vals) != 4:
                 raise ValueError("need 4 numbers")
             parsed_bbox = vals
         except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid bbox; expected 'x0,y0,x1,y1' in [0.0..1.0]")
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid bbox; expected 'x0,y0,x1,y1' with 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0",
+            )
 
-    res = engine.render_region_png(
-        doc_id=doc_id,
-        page=page,
-        bbox=parsed_bbox,
-        quadrant=quadrant,
-        focus_query=focus,
-        highlight_query=highlight,
-        dpi=dpi,
-    )
+    eff_focus = focus if focus is not None else focus_query
+    eff_highlight = highlight if highlight is not None else highlight_query
+    try:
+        res = engine.render_region_png(
+            doc_id=doc_id,
+            page=page,
+            bbox=parsed_bbox,
+            quadrant=quadrant,
+            focus_query=eff_focus,
+            highlight_query=eff_highlight,
+            dpi=dpi,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not res:
         raise HTTPException(status_code=404, detail="Region render unavailable for document/page")
     return Response(
@@ -372,16 +384,16 @@ async def api_upload(
     if hint_category and hint_category not in CATEGORIES:
         raise HTTPException(status_code=400, detail=f"Invalid hint_category, must be one of {CATEGORIES}")
 
-    inbox = os.path.join(DOCS_DIR, "99-inbox")
-    os.makedirs(inbox, exist_ok=True)
+    staging_dir = os.path.join(engine.data_dir, "upload_staging")
+    os.makedirs(staging_dir, exist_ok=True)
     all_results = []
     for uf in uploads:
         orig_name = os.path.basename(uf.filename or "upload.bin")
-        dest = os.path.join(inbox, orig_name)
+        dest = os.path.join(staging_dir, orig_name)
         idx = 2
         base, ext = os.path.splitext(orig_name)
         while os.path.exists(dest):
-            dest = os.path.join(inbox, f"{base}_{idx}{ext}")
+            dest = os.path.join(staging_dir, f"{base}_{idx}{ext}")
             idx += 1
         data = await uf.read()
         if not data:
@@ -389,13 +401,20 @@ async def api_upload(
             continue
         with open(dest, "wb") as f:
             f.write(data)
-        res = await asyncio.to_thread(
-            engine.ingest_file,
-            dest,
-            orig_name,
-            hint_category or None,
-            hint_device or None,
-        )
+        try:
+            res = await asyncio.to_thread(
+                engine.ingest_file,
+                dest,
+                orig_name,
+                hint_category or None,
+                hint_device or None,
+            )
+        finally:
+            if os.path.exists(dest):
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
         all_results.extend(res)
 
     return {"ok": True, "count": len(all_results), "results": all_results}
@@ -816,12 +835,13 @@ async def mcp_endpoint(request: Request):
                 q = str(args.get("query", "")).strip()
                 if not q:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'query'"}], "isError": True})
+                lim = int(args["limit"]) if args.get("limit") is not None else 10
                 hits = await asyncio.to_thread(
                     engine.search,
                     q,
                     args.get("category"),
                     args.get("device"),
-                    int(args.get("limit", 10)),
+                    lim,
                     base,
                     args.get("doc_type"),
                     args.get("version"),
@@ -833,7 +853,7 @@ async def mcp_endpoint(request: Request):
                 doc_id = str(args.get("doc_id", "")).strip()
                 if not doc_id:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'doc_id'"}], "isError": True})
-                start_p = int(args.get("start_page", 1))
+                start_p = int(args["start_page"]) if args.get("start_page") is not None else 1
                 end_p = int(args["end_page"]) if args.get("end_page") is not None else None
                 data = await asyncio.to_thread(engine.read_pages, doc_id, start_p, end_p, base)
                 if not data:
@@ -862,8 +882,8 @@ async def mcp_endpoint(request: Request):
                 doc_id = str(args.get("doc_id", "")).strip()
                 if not doc_id:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'doc_id'"}], "isError": True})
-                pg = int(args.get("page", 1))
-                dpi = int(args.get("dpi", 350))
+                pg = int(args["page"]) if args.get("page") is not None else 1
+                dpi = int(args["dpi"]) if args.get("dpi") is not None else 350
                 reg = await asyncio.to_thread(
                     engine.render_region_png,
                     doc_id=doc_id,
@@ -877,11 +897,13 @@ async def mcp_endpoint(request: Request):
                 if not reg or not reg.get("png_bytes"):
                     return _rpc_ok(
                         req_id,
-                        {"content": [{"type": "text", "text": f"Unable to render page {pg} for document '{doc_id}' (must be PDF or image)."}], "isError": True},
+                        {"content": [{"type": "text", "text": f"Unable to render page {pg} for document '{doc_id}' (must be PDF or image and within page range)."}], "isError": True},
                     )
                 png_bytes = reg.pop("png_bytes")
                 b_str = ",".join(str(x) for x in reg["normalized_bbox"])
-                reg["region_image_url"] = f"{base}/api/doc/{doc_id}/page/{pg}/region.png?bbox={b_str}&dpi={reg.get('effective_dpi', dpi)}"
+                hl_q = args.get("highlight_query") or args.get("focus_query")
+                hl_part = f"&highlight={urllib.parse.quote(str(hl_q), safe='')}" if hl_q else ""
+                reg["region_image_url"] = f"{base}/api/doc/{urllib.parse.quote(doc_id, safe='')}/page/{pg}/region.png?bbox={b_str}&dpi={reg.get('effective_dpi', dpi)}{hl_part}"
                 return _rpc_ok(
                     req_id,
                     {
@@ -901,13 +923,14 @@ async def mcp_endpoint(request: Request):
                 dev = str(args.get("device", "")).strip()
                 if not dev:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'device'"}], "isError": True})
+                lim = int(args["limit"]) if args.get("limit") is not None else 20
                 data = await asyncio.to_thread(
                     engine.lookup_register,
                     dev,
                     args.get("peripheral"),
                     args.get("register"),
                     args.get("query"),
-                    int(args.get("limit", 20)),
+                    lim,
                 )
                 return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
 

@@ -1,23 +1,21 @@
 <#
 .SYNOPSIS
-    hw-doc v2.0 — Hardware Datasheet & Dev-Board Hub CLI for Windows PowerShell.
+    hw-doc v2.0 -- Hardware Datasheet & Dev-Board Hub CLI for Windows PowerShell 5.1 / 7+.
 .DESCRIPTION
+    Pure 7-bit ASCII script (immune to Windows PowerShell 5.1 CP936 / missing-BOM issues).
+    Parses raw $args directly without CmdletBinding so short flags (-d, -p, -r, -c, -n, -l, -q)
+    never collide with PowerShell CommonParameters (-Debug, -PipelineVariable, etc.).
     Configure server via -u/--url, $env:HW_DOCS_URL, or comma-separated $env:HW_DOCS_URLS.
     Configure optional Bearer token via -t/--token, $env:HW_DOCS_TOKEN, or $env:MCP_AUTH_TOKEN.
     Default fallback: http://127.0.0.1:8091
 #>
 
-[CmdletBinding()]
-param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$CliArgs
-)
-
 $ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Net.Http
 
 function Show-Usage {
 @"
-hw-doc v2.0 — Hardware Datasheet & Dev-Board Hub CLI (Windows PowerShell)
+hw-doc v2.0 -- Hardware Datasheet & Dev-Board Hub CLI (Windows PowerShell)
 
 Usage:
   hw-doc [-u|--url <http://host:8091>] [-t|--token <bearer_token>] <command> [args...]
@@ -50,13 +48,15 @@ Environment:
 }
 
 function Fail([string]$Message) {
-    Write-Error $Message
+    [Console]::Error.WriteLine("Error: $Message")
     exit 1
 }
 
-$argList = [System.Collections.Generic.List[string]]::new()
-if ($CliArgs) {
-    foreach ($a in $CliArgs) { $argList.Add($a) }
+$argList = New-Object 'System.Collections.Generic.List[string]'
+foreach ($a in $args) {
+    if ($null -ne $a) {
+        [void]$argList.Add([string]$a)
+    }
 }
 
 $ExplicitUrl = $env:HW_DOCS_URL
@@ -84,10 +84,51 @@ while ($argList.Count -gt 0) {
     }
 }
 
-$ReqHeaders = @{}
 if ($AuthToken -and $AuthToken.Trim()) {
     $AuthToken = $AuthToken.Trim()
-    $ReqHeaders["Authorization"] = "Bearer $AuthToken"
+} else {
+    $AuthToken = ""
+}
+
+function Invoke-HwDocsJson {
+    param(
+        [string]$Uri,
+        [string]$Method = "GET",
+        [string]$JsonBody = "",
+        [int]$TimeoutSec = 30
+    )
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    try {
+        if ($AuthToken) {
+            $client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $AuthToken)
+        }
+        $httpMethod = New-Object System.Net.Http.HttpMethod($Method.ToUpperInvariant())
+        $req = New-Object System.Net.Http.HttpRequestMessage($httpMethod, $Uri)
+        try {
+            if ($JsonBody) {
+                $req.Content = New-Object System.Net.Http.StringContent($JsonBody, [System.Text.Encoding]::UTF8, "application/json")
+            }
+            $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+            try {
+                $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                $rawText = [System.Text.Encoding]::UTF8.GetString($bytes)
+                if (-not $resp.IsSuccessStatusCode) {
+                    throw "HTTP $([int]$resp.StatusCode): $rawText"
+                }
+                if (-not $rawText -or -not $rawText.Trim()) {
+                    return $null
+                }
+                return ($rawText | ConvertFrom-Json)
+            } finally {
+                if ($resp) { $resp.Dispose() }
+            }
+        } finally {
+            $req.Dispose()
+        }
+    } finally {
+        $client.Dispose()
+    }
 }
 
 function Resolve-BaseUrl {
@@ -96,14 +137,14 @@ function Resolve-BaseUrl {
     }
     $candidates = @()
     if ($env:HW_DOCS_URLS) {
-        $candidates = $env:HW_DOCS_URLS.Split(",") | ForEach-Object { $_.Trim().TrimEnd("/") } | Where-Object { $_ }
+        $candidates = @($env:HW_DOCS_URLS.Split(",") | ForEach-Object { $_.Trim().TrimEnd("/") } | Where-Object { $_ })
     }
     if (-not $candidates -or $candidates.Count -eq 0) {
         $candidates = @("http://127.0.0.1:8091")
     }
     foreach ($u in $candidates) {
         try {
-            $null = Invoke-RestMethod -Uri "$u/health" -Headers $ReqHeaders -TimeoutSec 2 -Method Get
+            $null = Invoke-HwDocsJson -Uri "$u/health" -Method "GET" -TimeoutSec 2
             return $u
         } catch {
             # try next candidate
@@ -123,6 +164,9 @@ if ($argList.Count -gt 1) {
     $rest = $argList.GetRange(1, $argList.Count - 1).ToArray()
 }
 
+$DocListHeading = "## " + [regex]::Unescape('\u6587\u6863\u6e05\u5355')
+$EmDash = [string][char]0x2014
+
 switch ($cmd) {
     { $_ -in @("-h", "--help", "help") } {
         Show-Usage
@@ -131,7 +175,7 @@ switch ($cmd) {
     "health" {
         $u = Resolve-BaseUrl
         Write-Output "Endpoint: $u"
-        (Invoke-RestMethod -Uri "$u/health" -Headers $ReqHeaders -Method Get) | ConvertTo-Json -Depth 10
+        (Invoke-HwDocsJson -Uri "$u/health" -Method "GET") | ConvertTo-Json -Depth 10
     }
     "catalog" {
         $u = Resolve-BaseUrl
@@ -139,19 +183,19 @@ switch ($cmd) {
         if ($rest.Count -ge 1 -and $rest[0]) {
             $uri += "?category=$([Uri]::EscapeDataString($rest[0]))"
         }
-        (Invoke-RestMethod -Uri $uri -Headers $ReqHeaders -Method Get) | ConvertTo-Json -Depth 10
+        (Invoke-HwDocsJson -Uri $uri -Method "GET") | ConvertTo-Json -Depth 10
     }
     "card" {
-        if ($rest.Count -lt 1) { Fail "Please provide a device slug (e.g. esp32-s3-wroom-1)" }
+        if ($rest.Count -lt 1 -or -not $rest[0]) { Fail "Please provide a device slug (e.g. esp32-s3-wroom-1)" }
         $u = Resolve-BaseUrl
         $dev = [Uri]::EscapeDataString($rest[0])
-        $resp = Invoke-RestMethod -Uri "$u/api/card/$dev" -Headers $ReqHeaders -Method Get
-        $md = if ($resp.readme_md) { $resp.readme_md } elseif ($resp.markdown) { $resp.markdown } else { $null }
+        $resp = Invoke-HwDocsJson -Uri "$u/api/card/$dev" -Method "GET"
+        $md = if ($resp.readme_md) { [string]$resp.readme_md } elseif ($resp.markdown) { [string]$resp.markdown } else { $null }
         if ($md) {
             Write-Output $md
-            if ($resp.docs -and ($md -notmatch "## 文档清单")) {
+            if ($resp.docs -and (-not $md.Contains($DocListHeading))) {
                 Write-Output "`n--- Documents ---"
-                foreach ($doc in $resp.docs) {
+                foreach ($doc in @($resp.docs)) {
                     $pgs = if ($null -ne $doc.total_pages) { $doc.total_pages } else { "?" }
                     Write-Output "- $($doc.doc_id) | $($doc.filename) ($pgs pages)"
                 }
@@ -161,7 +205,7 @@ switch ($cmd) {
         }
     }
     "toc" {
-        if ($rest.Count -lt 1) { Fail "Usage: hw-doc toc <doc_id> [-l|--max-level <N>] [-p|--parent <node_id>] [--json]" }
+        if ($rest.Count -lt 1 -or -not $rest[0]) { Fail "Usage: hw-doc toc <doc_id> [-l|--max-level <N>] [-p|--parent <node_id>] [--json]" }
         $docId = [Uri]::EscapeDataString($rest[0])
         $maxLvl = ""
         $parentId = ""
@@ -186,14 +230,15 @@ switch ($cmd) {
         if ($maxLvl) { $qParts += "max_level=$([Uri]::EscapeDataString($maxLvl))" }
         if ($parentId) { $qParts += "parent_id=$([Uri]::EscapeDataString($parentId))" }
         $qs = if ($qParts.Count -gt 0) { "?" + ($qParts -join "&") } else { "" }
-        $resp = Invoke-RestMethod -Uri "$u/api/doc/$docId/toc$qs" -Headers $ReqHeaders -Method Get
+        $resp = Invoke-HwDocsJson -Uri "$u/api/doc/$docId/toc$qs" -Method "GET"
         if ($rawJson) {
             $resp | ConvertTo-Json -Depth 10
         } else {
             Write-Output "Document: $($resp.filename) ($($resp.doc_id)) | Device: $($resp.device) | Pages: $($resp.total_pages)"
             Write-Output "TOC Nodes: showing $($resp.returned_nodes) of $($resp.total_toc_nodes)"
             Write-Output ("-" * 72)
-            foreach ($n in $resp.nodes) {
+            foreach ($n in @($resp.nodes)) {
+                if ($null -eq $n) { continue }
                 $lvl = [Math]::Max(0, [int]$n.level - 1)
                 $indent = "  " * $lvl
                 $span = if ($n.start_page -eq $n.end_page) { "p.$($n.start_page)" } else { "p.$($n.start_page)-$($n.end_page)" }
@@ -203,7 +248,7 @@ switch ($cmd) {
         }
     }
     { $_ -in @("registers", "regs") } {
-        if ($rest.Count -lt 1) { Fail "Usage: hw-doc registers <device> [-p|--peripheral <name>] [-r|--register <name>] [-q|--query <kw>] [-n <limit>] [--json]" }
+        if ($rest.Count -lt 1 -or -not $rest[0]) { Fail "Usage: hw-doc registers <device> [-p|--peripheral <name>] [-r|--register <name>] [-q|--query <kw>] [-n <limit>] [--json]" }
         $dev = $rest[0]
         $periph = ""
         $reg = ""
@@ -238,13 +283,15 @@ switch ($cmd) {
         if ($periph) { $qs += "&peripheral=$([Uri]::EscapeDataString($periph))" }
         if ($reg) { $qs += "&register=$([Uri]::EscapeDataString($reg))" }
         if ($q) { $qs += "&q=$([Uri]::EscapeDataString($q))" }
-        $resp = Invoke-RestMethod -Uri "$u/api/registers?$qs" -Headers $ReqHeaders -Method Get
+        $resp = Invoke-HwDocsJson -Uri "$u/api/registers?$qs" -Method "GET"
+        $regItems = @($resp.registers | Where-Object { $null -ne $_ })
         if ($rawJson) {
             $resp | ConvertTo-Json -Depth 10
-        } elseif (-not $resp.registers -or $resp.registers.Count -eq 0) {
-            if ($resp.peripherals -and $resp.peripherals.Count -gt 0) {
+        } elseif ($regItems.Count -eq 0) {
+            $periphItems = @($resp.peripherals | Where-Object { $null -ne $_ })
+            if ($periphItems.Count -gt 0) {
                 Write-Output "No matching registers; indexed SVD peripherals for $($resp.device):"
-                foreach ($p in $resp.peripherals) {
+                foreach ($p in $periphItems) {
                     Write-Output "  - $($p.peripheral): base=$($p.base_address) ($($p.register_count) registers)"
                 }
             } else {
@@ -253,20 +300,21 @@ switch ($cmd) {
         } else {
             Write-Output "Device: $($resp.device) | Matched SVD Registers: $($resp.count)"
             Write-Output ("-" * 78)
-            foreach ($r in $resp.registers) {
+            foreach ($r in $regItems) {
                 Write-Output "$($r.peripheral).$($r.reg_name) @ $($r.abs_address) (offset $($r.address_offset), $($r.size_bits)b, $($r.access), reset=$($r.reset_value))"
                 if ($r.description) {
                     Write-Output "  Desc: $($r.description)"
                 }
-                foreach ($f in $r.fields) {
-                    $fdesc = if ($f.description) { " — $($f.description)" } else { "" }
+                foreach ($f in @($r.fields)) {
+                    if ($null -eq $f) { continue }
+                    $fdesc = if ($f.description) { " $EmDash $($f.description)" } else { "" }
                     Write-Output ("    {0,-8} {1,-18} ({2}){3}" -f $f.bits, $f.name, $f.access, $fdesc)
                 }
             }
         }
     }
     "search" {
-        if ($rest.Count -lt 1) { Fail "Please provide a search query" }
+        if ($rest.Count -lt 1 -or -not $rest[0]) { Fail "Please provide a search query" }
         $q = $rest[0]
         $dev = ""
         $cat = ""
@@ -276,11 +324,26 @@ switch ($cmd) {
         $i = 1
         while ($i -lt $rest.Count) {
             switch ($rest[$i]) {
-                { $_ -in @("-d", "--device") } { $dev = $rest[$i + 1]; $i += 2 }
-                { $_ -in @("-c", "--category") } { $cat = $rest[$i + 1]; $i += 2 }
-                "--type" { $dtype = $rest[$i + 1]; $i += 2 }
-                "--version" { $ver = $rest[$i + 1]; $i += 2 }
-                { $_ -in @("-n", "--limit") } { $limit = [int]$rest[$i + 1]; $i += 2 }
+                { $_ -in @("-d", "--device") } {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $dev = $rest[$i + 1]; $i += 2
+                }
+                { $_ -in @("-c", "--category") } {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $cat = $rest[$i + 1]; $i += 2
+                }
+                "--type" {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $dtype = $rest[$i + 1]; $i += 2
+                }
+                "--version" {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $ver = $rest[$i + 1]; $i += 2
+                }
+                { $_ -in @("-n", "--limit") } {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $limit = [int]$rest[$i + 1]; $i += 2
+                }
                 default { Fail "Unknown option: $($rest[$i])" }
             }
         }
@@ -290,7 +353,7 @@ switch ($cmd) {
         if ($cat) { $qs += "&category=$([Uri]::EscapeDataString($cat))" }
         if ($dtype) { $qs += "&doc_type=$([Uri]::EscapeDataString($dtype))" }
         if ($ver) { $qs += "&version=$([Uri]::EscapeDataString($ver))" }
-        (Invoke-RestMethod -Uri "$u/api/search?$qs" -Headers $ReqHeaders -Method Get) | ConvertTo-Json -Depth 10
+        (Invoke-HwDocsJson -Uri "$u/api/search?$qs" -Method "GET") | ConvertTo-Json -Depth 10
     }
     "pages" {
         if ($rest.Count -lt 2) { Fail "Usage: hw-doc pages <doc_id> <start_page> [end_page]" }
@@ -298,17 +361,19 @@ switch ($cmd) {
         $start = [int]$rest[1]
         $end = if ($rest.Count -ge 3) { [int]$rest[2] } else { $start }
         $u = Resolve-BaseUrl
-        $resp = Invoke-RestMethod -Uri "$u/api/doc/$docId/pages?start=$start&end=$end" -Headers $ReqHeaders -Method Get
-        if ($resp.pages) {
-            foreach ($p in $resp.pages) {
+        $resp = Invoke-HwDocsJson -Uri "$u/api/doc/$docId/pages?start=$start&end=$end" -Method "GET"
+        if ($null -ne $resp.pages) {
+            foreach ($p in @($resp.pages)) {
+                if ($null -eq $p) { continue }
                 $sec = if ($p.section) { " [$($p.section)]" } else { "" }
                 Write-Output "===== Page $($p.page)$sec ====="
                 $txt = if ($null -ne $p.content) { $p.content } else { $p.text }
                 Write-Output $txt
             }
             if ($resp.errata_warnings) {
-                foreach ($ew in $resp.errata_warnings) {
-                    $periphs = ($ew.matched_peripherals -join ",")
+                foreach ($ew in @($resp.errata_warnings)) {
+                    if ($null -eq $ew) { continue }
+                    $periphs = (@($ew.matched_peripherals) -join ",")
                     Write-Output "`n[ERRATA WARNING] $($ew.filename) p.$($ew.page) ($periphs): $($ew.warning_snippet)"
                 }
             }
@@ -320,7 +385,7 @@ switch ($cmd) {
         $u = Resolve-BaseUrl
         $rescan = ($rest -contains "--all")
         $body = (@{ rescan_all = $rescan } | ConvertTo-Json -Compress)
-        (Invoke-RestMethod -Uri "$u/api/ingest" -Headers $ReqHeaders -Method Post -ContentType "application/json" -Body $body) | ConvertTo-Json -Depth 10
+        (Invoke-HwDocsJson -Uri "$u/api/ingest" -Method "POST" -JsonBody $body -TimeoutSec 120) | ConvertTo-Json -Depth 10
     }
     "push" {
         if ($rest.Count -lt 1) { Fail "Please provide at least one file or directory path" }
@@ -330,25 +395,32 @@ switch ($cmd) {
         $i = 0
         while ($i -lt $rest.Count) {
             switch ($rest[$i]) {
-                { $_ -in @("-c", "--category") } { $hintCat = $rest[$i + 1]; $i += 2 }
-                { $_ -in @("-d", "--device") } { $hintDev = $rest[$i + 1]; $i += 2 }
+                { $_ -in @("-c", "--category") } {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $hintCat = $rest[$i + 1]; $i += 2
+                }
+                { $_ -in @("-d", "--device") } {
+                    if ($i + 1 -ge $rest.Count) { Fail "Missing value for $($rest[$i])" }
+                    $hintDev = $rest[$i + 1]; $i += 2
+                }
                 default { $targets += $rest[$i]; $i += 1 }
             }
         }
+        if ($targets.Count -eq 0) { Fail "Please provide at least one file or directory path" }
         $allowed = @(
             ".pdf", ".md", ".txt", ".png", ".jpg", ".jpeg", ".webp",
             ".csv", ".svd", ".kicad_sch", ".kicad_sym", ".zip"
         )
-        $files = [System.Collections.Generic.List[string]]::new()
+        $files = New-Object 'System.Collections.Generic.List[string]'
         foreach ($t in $targets) {
             if (Test-Path -LiteralPath $t -PathType Leaf) {
-                $files.Add((Resolve-Path -LiteralPath $t).Path)
+                [void]$files.Add((Resolve-Path -LiteralPath $t).Path)
             } elseif (Test-Path -LiteralPath $t -PathType Container) {
                 Get-ChildItem -LiteralPath $t -Recurse -File | ForEach-Object {
                     if ($_.Name.StartsWith(".")) { return }
                     if ($_.FullName -match '(\\|/)(\.git|node_modules|__pycache__)(\\|/)') { return }
                     if ($allowed -contains $_.Extension.ToLowerInvariant()) {
-                        $files.Add($_.FullName)
+                        [void]$files.Add($_.FullName)
                     }
                 }
             } else {
@@ -361,11 +433,10 @@ switch ($cmd) {
 
         $u = Resolve-BaseUrl
         Write-Output "Uploading $($files.Count) file(s) to $u ..."
-        Add-Type -AssemblyName System.Net.Http
-        $http = [System.Net.Http.HttpClient]::new()
+        $http = New-Object System.Net.Http.HttpClient
         $http.Timeout = [TimeSpan]::FromSeconds(90)
         if ($AuthToken) {
-            $http.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $AuthToken)
+            $http.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $AuthToken)
         }
 
         $ok = 0; $dup = 0; $fail = 0
@@ -373,32 +444,57 @@ switch ($cmd) {
             for ($idx = 0; $idx -lt $files.Count; $idx++) {
                 $f = $files[$idx]
                 $fname = [System.IO.Path]::GetFileName($f)
-                $mp = [System.Net.Http.MultipartFormDataContent]::new()
+                $safeFname = $fname -replace '"', '_'
+                $mp = New-Object System.Net.Http.MultipartFormDataContent
                 $fs = $null
                 try {
                     $fs = [System.IO.File]::OpenRead($f)
-                    $sc = [System.Net.Http.StreamContent]::new($fs)
-                    $mp.Add($sc, "file", $fname)
-                    if ($hintCat) { $mp.Add([System.Net.Http.StringContent]::new($hintCat), "hint_category") }
-                    if ($hintDev) { $mp.Add([System.Net.Http.StringContent]::new($hintDev), "hint_device") }
-                    $respMsg = $http.PostAsync("$u/api/upload", $mp).GetAwaiter().GetResult()
-                    $raw = $respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                    if (-not $respMsg.IsSuccessStatusCode) {
-                        throw "HTTP $([int]$respMsg.StatusCode): $raw"
+                    $sc = New-Object System.Net.Http.StreamContent($fs)
+                    $sc.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream")
+                    $fileCd = New-Object System.Net.Http.Headers.ContentDispositionHeaderValue("form-data")
+                    $fileCd.Name = '"file"'
+                    $fileCd.FileName = '"' + $safeFname + '"'
+                    $sc.Headers.ContentDisposition = $fileCd
+                    $mp.Add($sc)
+
+                    if ($hintCat) {
+                        $hc = New-Object System.Net.Http.StringContent($hintCat, [System.Text.Encoding]::UTF8)
+                        $hcCd = New-Object System.Net.Http.Headers.ContentDispositionHeaderValue("form-data")
+                        $hcCd.Name = '"hint_category"'
+                        $hc.Headers.ContentDisposition = $hcCd
+                        $mp.Add($hc)
                     }
-                    $parsed = $raw | ConvertFrom-Json
-                    $items = if ($parsed.results) { $parsed.results } else { @($parsed) }
-                    foreach ($it in $items) {
-                        if ($it.duplicate) {
-                            $dup++
-                            $existing = if ($it.rel_path) { $it.rel_path } else { "$($it.category)/$($it.device)/$($it.filename)" }
-                            Write-Output "[$($idx + 1)/$($files.Count)] DUPLICATE: $fname -> $existing"
-                        } elseif ($it.status -eq "skipped") {
-                            Write-Output "[$($idx + 1)/$($files.Count)] SKIPPED: $fname ($($it.reason))"
-                        } else {
-                            $ok++
-                            Write-Output "[$($idx + 1)/$($files.Count)] INGESTED: $fname -> $($it.category)/$($it.device)/$($it.filename)"
+                    if ($hintDev) {
+                        $hd = New-Object System.Net.Http.StringContent($hintDev, [System.Text.Encoding]::UTF8)
+                        $hdCd = New-Object System.Net.Http.Headers.ContentDispositionHeaderValue("form-data")
+                        $hdCd.Name = '"hint_device"'
+                        $hd.Headers.ContentDisposition = $hdCd
+                        $mp.Add($hd)
+                    }
+
+                    $respMsg = $http.PostAsync("$u/api/upload", $mp).GetAwaiter().GetResult()
+                    try {
+                        $respBytes = $respMsg.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                        $raw = [System.Text.Encoding]::UTF8.GetString($respBytes)
+                        if (-not $respMsg.IsSuccessStatusCode) {
+                            throw "HTTP $([int]$respMsg.StatusCode): $raw"
                         }
+                        $parsed = $raw | ConvertFrom-Json
+                        $items = if ($parsed.results) { @($parsed.results) } else { @($parsed) }
+                        foreach ($it in $items) {
+                            if ($it.duplicate) {
+                                $dup++
+                                $existing = if ($it.rel_path) { $it.rel_path } else { "$($it.category)/$($it.device)/$($it.filename)" }
+                                Write-Output "[$($idx + 1)/$($files.Count)] DUPLICATE: $fname -> $existing"
+                            } elseif ($it.status -eq "skipped") {
+                                Write-Output "[$($idx + 1)/$($files.Count)] SKIPPED: $fname ($($it.reason))"
+                            } else {
+                                $ok++
+                                Write-Output "[$($idx + 1)/$($files.Count)] INGESTED: $fname -> $($it.category)/$($it.device)/$($it.filename)"
+                            }
+                        }
+                    } finally {
+                        if ($respMsg) { $respMsg.Dispose() }
                     }
                 } catch {
                     $fail++

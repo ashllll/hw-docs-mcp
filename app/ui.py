@@ -131,7 +131,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h2>🤖 MCP 接入地址</h2>
       <div class="mcp-box" id="mcpUrl"></div>
-      <p class="muted" style="margin:6px 0 0">Streamable HTTP (<code>/mcp</code>) · 支持工具：<code>hw_catalog</code> / <code>hw_get_card</code> / <code>hw_get_toc</code> / <code>hw_search</code> / <code>hw_read_pages</code> / <code>hw_render_region</code> / <code>hw_lookup_register</code></p>
+      <p class="muted" style="margin:6px 0 0">Streamable HTTP (<code>/mcp</code>) · 支持 8 个工具：<code>hw_catalog</code> / <code>hw_get_card</code> / <code>hw_get_toc</code> / <code>hw_search</code> / <code>hw_read_pages</code> / <code>hw_render_region</code> / <code>hw_lookup_register</code> / <code>hw_ingest</code></p>
     </div>
   </aside>
 
@@ -204,6 +204,10 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
+function jsArg(v) {
+  return esc(JSON.stringify(String(v == null ? '' : v)));
+}
+
 async function loadHealth() {
   try {
     const r = await fetch('/health');
@@ -218,10 +222,15 @@ async function loadHealth() {
 }
 
 async function loadCatalog() {
-  const r = await fetch('/api/catalog');
-  catalogData = await r.json();
-  $('#stats').textContent = `${catalogData.total_devices || 0} 器件 · ${catalogData.total_docs || 0} 文档`;
-  renderCatalog();
+  try {
+    const r = await fetch('/api/catalog');
+    if (!r.ok) return;
+    catalogData = await r.json();
+    $('#stats').textContent = `${catalogData.total_devices || 0} 器件 · ${catalogData.total_docs || 0} 文档`;
+    renderCatalog();
+  } catch (e) {
+    $('#catalogList').innerHTML = '<div class="muted">加载目录失败。</div>';
+  }
 }
 
 function renderCatalog() {
@@ -270,8 +279,9 @@ async function loadCard(device) {
   let docsHtml = '';
   let hasSvd = false;
   for (const doc of (data.docs || [])) {
-    if (doc.ext === '.svd' || doc.doc_type === 'svd') hasSvd = true;
-    const canImg = ['.pdf', '.png', '.jpg', '.jpeg', '.webp'].includes(doc.ext);
+    const ext = (doc.ext || (doc.filename && doc.filename.includes('.') ? '.' + doc.filename.split('.').pop() : '')).toLowerCase();
+    if (ext === '.svd' || doc.doc_type === 'svd') hasSvd = true;
+    const canImg = ['.pdf', '.png', '.jpg', '.jpeg', '.webp'].includes(ext);
     docsHtml += `<div class="doc-row">
       <div>
         <strong>${esc(doc.filename)}</strong>
@@ -280,9 +290,9 @@ async function loadCard(device) {
         <span class="muted">${doc.total_pages} 页</span>
       </div>
       <div class="doc-actions">
-        <button class="btn sec sm" onclick="viewToc('${esc(doc.doc_id)}', '${esc(doc.filename)}')">目录 TOC</button>
-        <button class="btn sec sm" onclick="viewPages('${esc(doc.doc_id)}', 1, 3)">读文本</button>
-        ${canImg ? `<button class="btn sm" onclick="viewRegion('${esc(doc.doc_id)}', 1, 150, '')">原图 / ROI</button>` : ''}
+        <button class="btn sec sm" onclick="viewToc(${jsArg(doc.doc_id)}, ${jsArg(doc.filename)})">目录 TOC</button>
+        <button class="btn sec sm" onclick="viewPages(${jsArg(doc.doc_id)}, 1, 3)">读文本</button>
+        ${canImg ? `<button class="btn sm" onclick="viewRegion(${jsArg(doc.doc_id)}, 1, 150, '')">原图 / ROI</button>` : ''}
       </div>
     </div>`;
   }
@@ -300,8 +310,12 @@ async function searchRegisters(device, query) {
   const dev = device || currentDevice;
   if (!dev) return;
   $('#regBody').innerHTML = '<span class="muted">查询中…</span>';
-  const url = `/api/registers?device=${encodeURIComponent(dev)}&query=${encodeURIComponent(query || '')}&limit=30`;
+  const url = `/api/registers?device=${encodeURIComponent(dev)}&q=${encodeURIComponent(query || '')}&limit=30`;
   const r = await fetch(url);
+  if (!r.ok) {
+    $('#regBody').innerHTML = '<span class="muted">寄存器查询失败。</span>';
+    return;
+  }
   const data = await r.json();
   const regs = data.registers || [];
   if (!regs.length) {
@@ -342,7 +356,7 @@ async function viewToc(docId, filename) {
   let html = '';
   for (const n of nodes) {
     const pad = Math.max(0, (n.level - 1) * 14);
-    html += `<div class="toc-row" style="padding-left:${8 + pad}px" onclick="viewPages('${esc(docId)}', ${n.start_page}, ${Math.min(n.end_page, n.start_page + 2)})">
+    html += `<div class="toc-row" style="padding-left:${8 + pad}px" onclick="viewPages(${jsArg(docId)}, ${n.start_page}, ${Math.min(n.end_page, n.start_page + 2)})">
       <span>${esc(n.title)} ${n.has_tables ? '<span class="badge info">表</span>' : ''}</span>
       <span class="muted">p.${n.start_page}${n.end_page > n.start_page ? '-' + n.end_page : ''}</span>
     </div>`;
@@ -359,6 +373,10 @@ async function doSearch() {
   let url = `/api/search?q=${encodeURIComponent(q)}&limit=20`;
   if (dt) url += `&doc_type=${encodeURIComponent(dt)}`;
   const r = await fetch(url);
+  if (!r.ok) {
+    $('#searchResults').innerHTML = '<div class="muted">检索请求失败。</div>';
+    return;
+  }
   const data = await r.json();
   const hits = data.results || [];
   if (!hits.length) {
@@ -370,9 +388,11 @@ async function doSearch() {
     const canImg = Boolean(h.page_image_url);
     let errHtml = '';
     if (h.errata_warnings && h.errata_warnings.length) {
-      const items = h.errata_warnings.map(ew =>
-        `<div>• <b>${esc(ew.filename)}</b> p.${ew.page}: ${esc(ew.snippet || '')} <a onclick="viewPages('${esc(ew.doc_id)}', ${ew.page}, ${ew.page})">查看勘误</a></div>`
-      ).join('');
+      const items = h.errata_warnings.map(ew => {
+        const eid = ew.errata_doc_id || ew.doc_id || '';
+        const esnip = ew.warning_snippet || ew.snippet || '';
+        return `<div>• <b>${esc(ew.filename)}</b> p.${ew.page}: ${esc(esnip)} ${eid ? `<a onclick="viewPages(${jsArg(eid)}, ${ew.page}, ${ew.page})">查看勘误</a>` : ''}</div>`;
+      }).join('');
       errHtml = `<div class="errata-box">⚠️ <strong>同器件 Silicon Errata 勘误预警：</strong>${items}</div>`;
     }
     html += `<div class="hit">
@@ -384,10 +404,10 @@ async function doSearch() {
           ${h.section ? `<span class="badge ok">${esc(h.section)}</span>` : ''}
         </div>
         <div class="doc-actions">
-          <button class="btn sec sm" onclick="viewPages('${esc(h.doc_id)}', ${h.page}, ${h.page})">看文本</button>
-          <button class="btn sec sm" onclick="viewToc('${esc(h.doc_id)}', '${esc(h.filename)}')">目录</button>
-          ${canImg ? `<button class="btn sm" onclick="viewRegion('${esc(h.doc_id)}', ${h.page}, 150, '')">原图</button>
-                      <button class="btn warn sm" onclick="viewRegion('${esc(h.doc_id)}', ${h.page}, 350, '', '${esc(q)}')">高清 ROI</button>` : ''}
+          <button class="btn sec sm" onclick="viewPages(${jsArg(h.doc_id)}, ${h.page}, ${h.page})">看文本</button>
+          <button class="btn sec sm" onclick="viewToc(${jsArg(h.doc_id)}, ${jsArg(h.filename)})">目录</button>
+          ${canImg ? `<button class="btn sm" onclick="viewRegion(${jsArg(h.doc_id)}, ${h.page}, 150, '')">原图</button>
+                      <button class="btn warn sm" onclick="viewRegion(${jsArg(h.doc_id)}, ${h.page}, 350, '', ${jsArg(q)})">高清 ROI</button>` : ''}
         </div>
       </div>
       <div class="hit-snip">${esc(h.snippet || '')}</div>
@@ -403,15 +423,28 @@ async function viewPages(docId, start, end) {
   $('#viewerTitle').textContent = `📖 文本阅读 · ${docId} (p.${start}-${end})`;
   $('#viewerBody').innerHTML = '<span class="muted">加载中…</span>';
   const r = await fetch(`/api/doc/${encodeURIComponent(docId)}/pages?start=${start}&end=${end}`);
+  if (!r.ok) {
+    $('#viewerBody').innerHTML = '<span class="muted">加载页面失败。</span>';
+    return;
+  }
   const data = await r.json();
   let html = '';
+  if (data.errata_warnings && data.errata_warnings.length) {
+    const items = data.errata_warnings.map(ew => {
+      const eid = ew.errata_doc_id || ew.doc_id || '';
+      const esnip = ew.warning_snippet || ew.snippet || '';
+      return `<div>• <b>${esc(ew.filename)}</b> p.${ew.page}: ${esc(esnip)} ${eid ? `<a onclick="viewPages(${jsArg(eid)}, ${ew.page}, ${ew.page})">查看勘误</a>` : ''}</div>`;
+    }).join('');
+    html += `<div class="errata-box" style="margin-bottom:10px">⚠️ <strong>同器件 Silicon Errata 勘误预警：</strong>${items}</div>`;
+  }
   for (const p of (data.pages || [])) {
+    const pageTxt = p.content != null ? p.content : (p.text || '');
     html += `<div style="margin-bottom:12px">
       <div class="hit-head">
         <div><strong>第 ${p.page} 页</strong> ${p.section ? `<span class="badge ok">${esc(p.section)}</span>` : ''}</div>
-        ${p.page_image_url ? `<button class="btn sm" onclick="viewRegion('${esc(docId)}', ${p.page}, 150, '')">查看本页原图 / ROI</button>` : ''}
+        ${p.page_image_url ? `<button class="btn sm" onclick="viewRegion(${jsArg(docId)}, ${p.page}, 150, '')">查看本页原图 / ROI</button>` : ''}
       </div>
-      <pre class="md">${esc(p.text || '')}</pre>
+      <pre class="md">${esc(pageTxt)}</pre>
     </div>`;
   }
   $('#viewerBody').innerHTML = html || '<span class="muted">无内容</span>';
@@ -437,11 +470,15 @@ function viewRegion(docId, page, dpi = 150, quadrant = '', focusQuery = '') {
       <option value="TR" ${quadrant=='TR'?'selected':''}>右上 (TR)</option>
       <option value="BL" ${quadrant=='BL'?'selected':''}>左下 (BL)</option>
       <option value="BR" ${quadrant=='BR'?'selected':''}>右下 (BR)</option>
+      <option value="TOP" ${quadrant=='TOP'?'selected':''}>上半页 (TOP)</option>
+      <option value="BOTTOM" ${quadrant=='BOTTOM'?'selected':''}>下半页 (BOTTOM)</option>
+      <option value="LEFT" ${quadrant=='LEFT'?'selected':''}>左半页 (LEFT)</option>
+      <option value="RIGHT" ${quadrant=='RIGHT'?'selected':''}>右半页 (RIGHT)</option>
       <option value="CENTER" ${quadrant=='CENTER'?'selected':''}>居中 (CENTER)</option>
     </select>
-    <input type="text" id="roiFocus" value="${esc(focusQuery)}" placeholder="自动聚焦关键词 (focus_query)" />
+    <input type="text" id="roiFocus" value="${esc(focusQuery)}" placeholder="自动聚焦关键词 (focus)" />
     <button class="btn sm" onclick="refreshRegion()">渲染</button>
-    <button class="btn sec sm" onclick="viewPages('${esc(docId)}', parseInt($('#roiPage').value)||1, parseInt($('#roiPage').value)||1)">切回文本</button>
+    <button class="btn sec sm" onclick="viewPages(${jsArg(docId)}, parseInt($('#roiPage').value)||1, parseInt($('#roiPage').value)||1)">切回文本</button>
   `;
   refreshRegion();
   $('#viewerCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -455,10 +492,10 @@ function refreshRegion() {
   const focus = ($('#roiFocus').value || '').trim();
   const qs = new URLSearchParams({ dpi: String(dpi) });
   if (quad) qs.set('quadrant', quad);
-  if (focus) { qs.set('focus_query', focus); qs.set('highlight_query', focus); }
+  if (focus) { qs.set('focus', focus); qs.set('highlight', focus); }
   const imgUrl = `/api/doc/${encodeURIComponent(docId)}/page/${pg}/region.png?${qs.toString()}`;
   $('#viewerTitle').textContent = `🖼️ 页面渲染 · ${docId} p.${pg} (${dpi} DPI${quad ? ' · ' + quad : ''}${focus ? ' · 聚焦:' + focus : ''})`;
-  $('#viewerBody').innerHTML = `<img class="page-img" src="${imgUrl}" alt="page render" />`;
+  $('#viewerBody').innerHTML = `<img class="page-img" src="${imgUrl}" alt="page render" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'muted',textContent:'无法渲染该页码或区域（请检查页码范围）。'}))" />`;
 }
 
 async function uploadFiles(fileList) {
@@ -494,18 +531,25 @@ dz.ondrop = e => { e.preventDefault(); dz.classList.remove('drag'); uploadFiles(
 
 $('#rescanBtn').onclick = async () => {
   $('#uploadLog').textContent = '正在扫描 99-inbox 与文档库…';
-  const r = await fetch('/api/ingest', {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ rescan_all: true }),
-  });
-  const d = await r.json();
-  if (!r.ok) {
-    $('#uploadLog').textContent = `❌ 扫描失败 (${r.status}): ${d.error || d.detail || 'Unauthorized'}`;
-    return;
+  try {
+    const r = await fetch('/api/ingest', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ rescan_all: true }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      $('#uploadLog').textContent = `❌ 扫描失败 (${r.status}): ${d.error || d.detail || 'Unauthorized'}`;
+      return;
+    }
+    const inboxCnt = Array.isArray(d.inbox_processed) ? d.inbox_processed.length : (d.inbox_ingested || 0);
+    const libCnt = Array.isArray(d.library_added) ? d.library_added.length : (d.library_synced || 0);
+    const prunedCnt = Array.isArray(d.pruned) ? d.pruned.length : 0;
+    $('#uploadLog').textContent = `✅ 扫描完成：inbox 处理 ${inboxCnt}，库内同步 ${libCnt}${prunedCnt ? '，清理失效 ' + prunedCnt : ''}`;
+    await loadCatalog();
+  } catch (e) {
+    $('#uploadLog').textContent = '❌ 扫描异常: ' + e;
   }
-  $('#uploadLog').textContent = `✅ 扫描完成：inbox 新增 ${d.inbox_ingested || 0}，库内同步 ${d.library_synced || 0}`;
-  await loadCatalog();
 };
 
 $('#searchBtn').onclick = doSearch;

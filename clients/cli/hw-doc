@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# hw-doc v2.0 — CLI for hw-docs-mcp (macOS / Linux)
+# hw-doc v2.0 — CLI for hw-docs-mcp (macOS / Linux, Bash 3.2+ compatible)
 # Configure server via -u/--url, HW_DOCS_URL, or comma-separated HW_DOCS_URLS.
 # Configure optional Bearer token via -t/--token, HW_DOCS_TOKEN, or MCP_AUTH_TOKEN.
 # Default fallback: http://127.0.0.1:8091
@@ -94,8 +94,9 @@ detect_url() {
 
   local candidates=()
   if [[ -n "$URLS_CSV" ]]; then
+    local raw_urls=()
     IFS=',' read -r -a raw_urls <<< "$URLS_CSV"
-    for item in "${raw_urls[@]}"; do
+    for item in ${raw_urls[@]+"${raw_urls[@]}"}; do
       item="${item#"${item%%[![:space:]]*}"}"
       item="${item%"${item##*[![:space:]]}"}"
       [[ -n "$item" ]] && candidates+=("${item%/}")
@@ -105,13 +106,13 @@ detect_url() {
     candidates=("http://127.0.0.1:8091")
   fi
 
-  for u in "${candidates[@]}"; do
-    if curl -fsS --connect-timeout 1 --max-time 2 "${CURL_AUTH[@]}" "$u/health" >/dev/null 2>&1; then
+  for u in ${candidates[@]+"${candidates[@]}"}; do
+    if curl -fsS --connect-timeout 1 --max-time 2 ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "$u/health" >/dev/null 2>&1; then
       echo "$u"
       return 0
     fi
   done
-  die "Cannot reach hw-docs server (tried: ${candidates[*]}). Set HW_DOCS_URL or pass --url."
+  die "Cannot reach hw-docs server (tried: ${candidates[*]-}). Set HW_DOCS_URL or pass --url."
 }
 
 urlencode() {
@@ -129,22 +130,23 @@ case "$CMD" in
   health)
     U="$(detect_url)"
     echo "Endpoint: $U"
-    curl -fsS "${CURL_AUTH[@]}" "$U/health" | python3 -m json.tool
+    curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "$U/health" | python3 -m json.tool
     ;;
   catalog)
     U="$(detect_url)"
     CAT="${1:-}"
     if [[ -n "$CAT" ]]; then
-      curl -fsS "${CURL_AUTH[@]}" --get --data-urlencode "category=$CAT" "$U/api/catalog" | python3 -m json.tool
+      curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} --get --data-urlencode "category=$CAT" "$U/api/catalog" | python3 -m json.tool
     else
-      curl -fsS "${CURL_AUTH[@]}" "$U/api/catalog" | python3 -m json.tool
+      curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "$U/api/catalog" | python3 -m json.tool
     fi
     ;;
   card)
-    DEV="${1:?Please provide a device slug (e.g. esp32-s3-wroom-1)}"
+    [[ $# -ge 1 && -n "${1:-}" ]] || die "Please provide a device slug (e.g. esp32-s3-wroom-1)"
+    DEV="$1"
     U="$(detect_url)"
     DEV_ENC="$(urlencode "$DEV")"
-    curl -fsS "${CURL_AUTH[@]}" "$U/api/card/$DEV_ENC" | python3 -c '
+    curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "$U/api/card/$DEV_ENC" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 md = d.get("readme_md") or d.get("markdown") if isinstance(d, dict) else None
@@ -160,15 +162,16 @@ else:
 '
     ;;
   toc)
-    DOC_ID="${1:?Usage: hw-doc toc <doc_id> [-l|--max-level <N>] [-p|--parent <node_id>] [--json]}"
+    [[ $# -ge 1 && -n "${1:-}" ]] || die "Usage: hw-doc toc <doc_id> [-l|--max-level <N>] [-p|--parent <node_id>] [--json]"
+    DOC_ID="$1"
     shift
     MAX_LVL=""
     PARENT_ID=""
     RAW_JSON="0"
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        -l|--max-level) MAX_LVL="${2:?Missing value for $1}"; shift 2 ;;
-        -p|--parent) PARENT_ID="${2:?Missing value for $1}"; shift 2 ;;
+        -l|--max-level) [[ $# -ge 2 ]] || die "Missing value for $1"; MAX_LVL="$2"; shift 2 ;;
+        -p|--parent) [[ $# -ge 2 ]] || die "Missing value for $1"; PARENT_ID="$2"; shift 2 ;;
         --json) RAW_JSON="1"; shift ;;
         *) die "Unknown option for toc: $1" ;;
       esac
@@ -179,9 +182,9 @@ else:
     [[ -n "$MAX_LVL" ]] && ARGS+=(--data-urlencode "max_level=$MAX_LVL")
     [[ -n "$PARENT_ID" ]] && ARGS+=(--data-urlencode "parent_id=$PARENT_ID")
     if [[ "$RAW_JSON" == "1" ]]; then
-      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/doc/$DOC_ENC/toc" | python3 -m json.tool
+      curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} ${ARGS[@]+"${ARGS[@]}"} "$U/api/doc/$DOC_ENC/toc" | python3 -m json.tool
     else
-      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/doc/$DOC_ENC/toc" | python3 -c '
+      curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} ${ARGS[@]+"${ARGS[@]}"} "$U/api/doc/$DOC_ENC/toc" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 print("Document: {} ({}) | Device: {} | Pages: {}".format(d.get("filename"), d.get("doc_id"), d.get("device"), d.get("total_pages")))
@@ -197,7 +200,8 @@ for n in d.get("nodes", []):
     fi
     ;;
   registers|regs)
-    DEV="${1:?Usage: hw-doc registers <device> [-p|--peripheral <name>] [-r|--register <name>] [-q|--query <kw>] [-n <limit>] [--json]}"
+    [[ $# -ge 1 && -n "${1:-}" ]] || die "Usage: hw-doc registers <device> [-p|--peripheral <name>] [-r|--register <name>] [-q|--query <kw>] [-n <limit>] [--json]"
+    DEV="$1"
     shift
     PERIPH=""
     REG=""
@@ -206,10 +210,10 @@ for n in d.get("nodes", []):
     RAW_JSON="0"
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        -p|--peripheral) PERIPH="${2:?Missing value for $1}"; shift 2 ;;
-        -r|--register) REG="${2:?Missing value for $1}"; shift 2 ;;
-        -q|--query) Q="${2:?Missing value for $1}"; shift 2 ;;
-        -n|--limit) LIMIT="${2:?Missing value for $1}"; shift 2 ;;
+        -p|--peripheral) [[ $# -ge 2 ]] || die "Missing value for $1"; PERIPH="$2"; shift 2 ;;
+        -r|--register) [[ $# -ge 2 ]] || die "Missing value for $1"; REG="$2"; shift 2 ;;
+        -q|--query) [[ $# -ge 2 ]] || die "Missing value for $1"; Q="$2"; shift 2 ;;
+        -n|--limit) [[ $# -ge 2 ]] || die "Missing value for $1"; LIMIT="$2"; shift 2 ;;
         --json) RAW_JSON="1"; shift ;;
         *) die "Unknown option for registers: $1" ;;
       esac
@@ -220,9 +224,9 @@ for n in d.get("nodes", []):
     [[ -n "$REG" ]] && ARGS+=(--data-urlencode "register=$REG")
     [[ -n "$Q" ]] && ARGS+=(--data-urlencode "q=$Q")
     if [[ "$RAW_JSON" == "1" ]]; then
-      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/registers" | python3 -m json.tool
+      curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} ${ARGS[@]+"${ARGS[@]}"} "$U/api/registers" | python3 -m json.tool
     else
-      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/registers" | python3 -c '
+      curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} ${ARGS[@]+"${ARGS[@]}"} "$U/api/registers" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 regs = d.get("registers", [])
@@ -252,7 +256,8 @@ for r in regs:
     fi
     ;;
   search)
-    Q="${1:?Please provide a search query}"
+    [[ $# -ge 1 && -n "${1:-}" ]] || die "Please provide a search query"
+    Q="$1"
     shift
     DEV=""
     CAT=""
@@ -261,11 +266,11 @@ for r in regs:
     LIMIT="10"
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        -d|--device) DEV="${2:?}"; shift 2 ;;
-        -c|--category) CAT="${2:?}"; shift 2 ;;
-        --type) DTYPE="${2:?}"; shift 2 ;;
-        --version) VER="${2:?}"; shift 2 ;;
-        -n|--limit) LIMIT="${2:?}"; shift 2 ;;
+        -d|--device) [[ $# -ge 2 ]] || die "Missing value for $1"; DEV="$2"; shift 2 ;;
+        -c|--category) [[ $# -ge 2 ]] || die "Missing value for $1"; CAT="$2"; shift 2 ;;
+        --type) [[ $# -ge 2 ]] || die "Missing value for $1"; DTYPE="$2"; shift 2 ;;
+        --version) [[ $# -ge 2 ]] || die "Missing value for $1"; VER="$2"; shift 2 ;;
+        -n|--limit) [[ $# -ge 2 ]] || die "Missing value for $1"; LIMIT="$2"; shift 2 ;;
         *) die "Unknown option: $1" ;;
       esac
     done
@@ -275,15 +280,17 @@ for r in regs:
     [[ -n "$CAT" ]] && ARGS+=(--data-urlencode "category=$CAT")
     [[ -n "$DTYPE" ]] && ARGS+=(--data-urlencode "doc_type=$DTYPE")
     [[ -n "$VER" ]] && ARGS+=(--data-urlencode "version=$VER")
-    curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/search" | python3 -m json.tool
+    curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} ${ARGS[@]+"${ARGS[@]}"} "$U/api/search" | python3 -m json.tool
     ;;
   pages)
-    DOC_ID="${1:?Please provide doc_id}"
-    START="${2:?Please provide start_page}"
+    [[ $# -ge 2 && -n "${1:-}" && -n "${2:-}" ]] || die "Usage: hw-doc pages <doc_id> <start_page> [end_page]"
+    DOC_ID="$1"
+    START="$2"
     END="${3:-$START}"
     U="$(detect_url)"
     DOC_ENC="$(urlencode "$DOC_ID")"
-    curl -fsS "${CURL_AUTH[@]}" "$U/api/doc/${DOC_ENC}/pages?start=${START}&end=${END}" | python3 -c '
+    ARGS=(--get --data-urlencode "start=$START" --data-urlencode "end=$END")
+    curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} ${ARGS[@]+"${ARGS[@]}"} "$U/api/doc/${DOC_ENC}/pages" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 for p in d.get("pages", []):
@@ -301,22 +308,23 @@ if "pages" not in d:
     U="$(detect_url)"
     RESCAN="false"
     [[ "${1:-}" == "--all" ]] && RESCAN="true"
-    curl -fsS "${CURL_AUTH[@]}" -X POST -H "Content-Type: application/json" -d "{\"rescan_all\": ${RESCAN}}" "$U/api/ingest" | python3 -m json.tool
+    curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} -X POST -H "Content-Type: application/json" -d "{\"rescan_all\": ${RESCAN}}" "$U/api/ingest" | python3 -m json.tool
     ;;
   push)
     [[ $# -gt 0 ]] || die "Please provide at least one file or directory path"
-    U="$(detect_url)"
     HINT_CAT=""
     HINT_DEV=""
     TARGETS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --category|-c) HINT_CAT="${2:?}"; shift 2 ;;
-        --device|-d) HINT_DEV="${2:?}"; shift 2 ;;
+        --category|-c) [[ $# -ge 2 ]] || die "Missing value for $1"; HINT_CAT="$2"; shift 2 ;;
+        --device|-d) [[ $# -ge 2 ]] || die "Missing value for $1"; HINT_DEV="$2"; shift 2 ;;
         *) TARGETS+=("$1"); shift ;;
       esac
     done
-    _HW_DOCS_INTERNAL_TOKEN="$AUTH_TOKEN" python3 - "$U" "$HINT_CAT" "$HINT_DEV" "${TARGETS[@]}" <<'PY'
+    [[ ${#TARGETS[@]} -gt 0 ]] || die "Please provide at least one file or directory path"
+    U="$(detect_url)"
+    _HW_DOCS_INTERNAL_TOKEN="$AUTH_TOKEN" python3 - "$U" "$HINT_CAT" "$HINT_DEV" ${TARGETS[@]+"${TARGETS[@]}"} <<'PY'
 import json, os, sys, urllib.error, urllib.request, uuid
 
 base_url, hint_cat, hint_dev = sys.argv[1], sys.argv[2], sys.argv[3]

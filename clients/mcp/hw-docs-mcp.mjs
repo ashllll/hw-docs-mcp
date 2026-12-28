@@ -48,11 +48,12 @@ const CANDIDATE_BASES = (() => {
   if (list.length === 0) {
     list.push('http://127.0.0.1:8091');
   }
-  return [...new Set(list.map((u) => u.replace(/\/+$/, '')))];
+  return [...new Set(list.map((u) => u.replace(/\/+$/, '').replace(/\/mcp$/i, '')))];
 })();
 
 let activeBase = null;
 let lastProbeMs = 0;
+let inflightProbe = null;
 let negotiatedVersion = '2025-06-18';
 
 function buildHeaders(extra = {}) {
@@ -68,27 +69,37 @@ async function probeBase(force = false) {
   if (!force && activeBase && now - lastProbeMs < 30_000) {
     return activeBase;
   }
-  for (const base of CANDIDATE_BASES) {
-    try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1800);
-      const res = await fetch(`${base}/health`, {
-        headers: buildHeaders(),
-        signal: ctrl.signal,
-      });
-      clearTimeout(t);
-      if (res.ok) {
-        activeBase = base;
-        lastProbeMs = Date.now();
-        return base;
-      }
-    } catch {
-      // try next candidate
-    }
+  if (!force && inflightProbe) {
+    return inflightProbe;
   }
-  throw new Error(
-    `Cannot reach hw-docs server (tried: ${CANDIDATE_BASES.join(', ')}). Set HW_DOCS_URL or HW_DOCS_URLS.`
-  );
+  inflightProbe = (async () => {
+    for (const base of CANDIDATE_BASES) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 1800);
+        const res = await fetch(`${base}/health`, {
+          headers: buildHeaders(),
+          signal: ctrl.signal,
+        });
+        clearTimeout(t);
+        if (res.ok) {
+          activeBase = base;
+          lastProbeMs = Date.now();
+          return base;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    throw new Error(
+      `Cannot reach hw-docs server (tried: ${CANDIDATE_BASES.join(', ')}). Set HW_DOCS_URL or HW_DOCS_URLS.`
+    );
+  })();
+  try {
+    return await inflightProbe;
+  } finally {
+    inflightProbe = null;
+  }
 }
 
 async function forwardMcp(msg) {
@@ -264,8 +275,15 @@ rl.on('line', async (line) => {
   } catch {
     return;
   }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return;
+  }
 
-  const isNotification = msg.id === undefined || msg.id === null;
+  const isNotification =
+    !('id' in msg) ||
+    msg.id === undefined ||
+    msg.id === null ||
+    (typeof msg.method === 'string' && msg.method.startsWith('notifications/'));
 
   try {
     const resp = await forwardMcp(msg);
