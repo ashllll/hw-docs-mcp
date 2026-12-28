@@ -1,61 +1,78 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# hw-doc — CLI for hw-docs-mcp (macOS / Linux)
+# hw-doc v2.0 — CLI for hw-docs-mcp (macOS / Linux)
 # Configure server via -u/--url, HW_DOCS_URL, or comma-separated HW_DOCS_URLS.
+# Configure optional Bearer token via -t/--token, HW_DOCS_TOKEN, or MCP_AUTH_TOKEN.
 # Default fallback: http://127.0.0.1:8091
 
 BASE_URL="${HW_DOCS_URL:-}"
 URLS_CSV="${HW_DOCS_URLS:-}"
+AUTH_TOKEN="${HW_DOCS_TOKEN:-${MCP_AUTH_TOKEN:-}}"
 
 usage() {
   cat <<'EOF'
-hw-doc — Hardware Datasheet & Dev-Board Hub CLI (macOS / Linux)
+hw-doc v2.0 — Hardware Datasheet & Dev-Board Hub CLI (macOS / Linux)
 
 Usage:
-  hw-doc [-u|--url <http://host:8091>] <command> [args...]
+  hw-doc [-u|--url <http://host:8091>] [-t|--token <bearer_token>] <command> [args...]
 
 Commands:
-  search <query> [-d <device>] [-c <category>] [-n <limit>]
-      Page-level full-text search (SQLite FTS5); returns doc_id, exact page, and snippet.
+  search <query> [-d <device>] [-c <category>] [--type <doc_type>] [--version <ver>] [-n <limit>]
+      Hybrid Contextual BM25 + Trigram search; returns doc_id, page, section, snippet, and errata warnings.
   catalog [category]
       List all indexed devices and documents (L1 catalog).
   card <device>
       Display the L2 README.md quick-reference card for a device.
+  toc <doc_id> [-l|--max-level <1..8>] [-p|--parent <node_id>] [--json]
+      Display the untruncated hierarchical Table of Contents tree for a document.
   pages <doc_id> <start_page> [end_page]
-      Read exact page text from a document (default 1 page, max 8 pages per call).
+      Read exact page text (max 8 pages per call) plus automatic same-device Silicon Errata warnings.
+  registers <device> [-p|--peripheral <name>] [-r|--register <name>] [-q|--query <kw>] [-n <limit>] [--json]
+      Query deterministic CMSIS-SVD register offsets, reset values, and bitfields (alias: regs).
   push <file_or_dir...> [-c|--category <cat>] [-d|--device <slug>]
-      Batch-upload PDF/MD/TXT/CSV/image/ZIP files for auto-classification & dedup.
+      Batch-upload PDF/MD/TXT/CSV/SVD/KiCad(.kicad_sch,.kicad_sym)/image/ZIP files.
   ingest [--all]
       Trigger immediate 99-inbox/ scan (add --all to also rescan existing category dirs).
   health
-      Check hw-docs server connectivity and stats.
+      Check hw-docs server connectivity, capabilities, and stats.
 
 Environment:
-  HW_DOCS_URL   Single server URL (default: http://127.0.0.1:8091)
-  HW_DOCS_URLS  Comma-separated failover URLs (e.g. http://host1:8091,http://host2:8091)
+  HW_DOCS_URL    Single server URL (default: http://127.0.0.1:8091)
+  HW_DOCS_URLS   Comma-separated failover URLs (e.g. http://host1:8091,http://host2:8091)
+  HW_DOCS_TOKEN  Optional Bearer token (falls back to MCP_AUTH_TOKEN if set)
 
 Examples:
   export HW_DOCS_URL="http://127.0.0.1:8091"
-  hw-doc search "ESP32-S3 strapping"
-  hw-doc card esp32-s3-wroom-1
-  hw-doc pages <doc_id> 12 14
-  hw-doc push ~/Downloads/datasheets/
-  hw-doc -u http://your-nas-host:8091 health
+  hw-doc search "ESP32-S3 启动引脚"
+  hw-doc toc <doc_id> --max-level 2
+  hw-doc registers stm32h743 -p GPIOB -r MODER
+  hw-doc push ~/Downloads/datasheets_and_kicad/
+  hw-doc -u http://nas.local:8091 -t my-secret-token ingest --all
 EOF
 }
 
 die() { echo "Error: $*" >&2; exit 1; }
 
-# Parse optional global -u/--url flag before subcommand
+# Parse optional global -u/--url and -t/--token flags before subcommand
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -u|--url)
-      BASE_URL="${2:?Missing value for $1}"
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      BASE_URL="$2"
       shift 2
       ;;
     --url=*)
       BASE_URL="${1#--url=}"
+      shift
+      ;;
+    -t|--token)
+      [[ $# -ge 2 ]] || die "Missing value for $1"
+      AUTH_TOKEN="$2"
+      shift 2
+      ;;
+    --token=*)
+      AUTH_TOKEN="${1#--token=}"
       shift
       ;;
     *)
@@ -63,6 +80,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+CURL_AUTH=()
+if [[ -n "$AUTH_TOKEN" ]]; then
+  CURL_AUTH=(-H "Authorization: Bearer $AUTH_TOKEN")
+fi
 
 detect_url() {
   if [[ -n "$BASE_URL" ]]; then
@@ -84,12 +106,16 @@ detect_url() {
   fi
 
   for u in "${candidates[@]}"; do
-    if curl -fsS --connect-timeout 1 --max-time 2 "$u/health" >/dev/null 2>&1; then
+    if curl -fsS --connect-timeout 1 --max-time 2 "${CURL_AUTH[@]}" "$u/health" >/dev/null 2>&1; then
       echo "$u"
       return 0
     fi
   done
   die "Cannot reach hw-docs server (tried: ${candidates[*]}). Set HW_DOCS_URL or pass --url."
+}
+
+urlencode() {
+  python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
 }
 
 CMD="${1:-help}"
@@ -103,21 +129,22 @@ case "$CMD" in
   health)
     U="$(detect_url)"
     echo "Endpoint: $U"
-    curl -fsS "$U/health" | python3 -m json.tool
+    curl -fsS "${CURL_AUTH[@]}" "$U/health" | python3 -m json.tool
     ;;
   catalog)
     U="$(detect_url)"
     CAT="${1:-}"
     if [[ -n "$CAT" ]]; then
-      curl -fsS --get --data-urlencode "category=$CAT" "$U/api/catalog" | python3 -m json.tool
+      curl -fsS "${CURL_AUTH[@]}" --get --data-urlencode "category=$CAT" "$U/api/catalog" | python3 -m json.tool
     else
-      curl -fsS "$U/api/catalog" | python3 -m json.tool
+      curl -fsS "${CURL_AUTH[@]}" "$U/api/catalog" | python3 -m json.tool
     fi
     ;;
   card)
     DEV="${1:?Please provide a device slug (e.g. esp32-s3-wroom-1)}"
     U="$(detect_url)"
-    curl -fsS "$U/api/card/$DEV" | python3 -c '
+    DEV_ENC="$(urlencode "$DEV")"
+    curl -fsS "${CURL_AUTH[@]}" "$U/api/card/$DEV_ENC" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 md = d.get("readme_md") or d.get("markdown") if isinstance(d, dict) else None
@@ -132,16 +159,112 @@ else:
     print(json.dumps(d, ensure_ascii=False, indent=2))
 '
     ;;
+  toc)
+    DOC_ID="${1:?Usage: hw-doc toc <doc_id> [-l|--max-level <N>] [-p|--parent <node_id>] [--json]}"
+    shift
+    MAX_LVL=""
+    PARENT_ID=""
+    RAW_JSON="0"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -l|--max-level) MAX_LVL="${2:?Missing value for $1}"; shift 2 ;;
+        -p|--parent) PARENT_ID="${2:?Missing value for $1}"; shift 2 ;;
+        --json) RAW_JSON="1"; shift ;;
+        *) die "Unknown option for toc: $1" ;;
+      esac
+    done
+    U="$(detect_url)"
+    DOC_ENC="$(urlencode "$DOC_ID")"
+    ARGS=(--get)
+    [[ -n "$MAX_LVL" ]] && ARGS+=(--data-urlencode "max_level=$MAX_LVL")
+    [[ -n "$PARENT_ID" ]] && ARGS+=(--data-urlencode "parent_id=$PARENT_ID")
+    if [[ "$RAW_JSON" == "1" ]]; then
+      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/doc/$DOC_ENC/toc" | python3 -m json.tool
+    else
+      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/doc/$DOC_ENC/toc" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("Document: {} ({}) | Device: {} | Pages: {}".format(d.get("filename"), d.get("doc_id"), d.get("device"), d.get("total_pages")))
+print("TOC Nodes: showing {} of {}".format(d.get("returned_nodes", 0), d.get("total_toc_nodes", 0)))
+print("-" * 72)
+for n in d.get("nodes", []):
+    indent = "  " * max(0, int(n.get("level", 1)) - 1)
+    sp, ep = n.get("start_page", 1), n.get("end_page", 1)
+    span = "p.{}".format(sp) if sp == ep else "p.{}-{}".format(sp, ep)
+    tbl = " [tables]" if n.get("has_tables") else ""
+    print("{}[{}] {:<10} {}{}".format(indent, n.get("node_id"), span, n.get("title"), tbl))
+'
+    fi
+    ;;
+  registers|regs)
+    DEV="${1:?Usage: hw-doc registers <device> [-p|--peripheral <name>] [-r|--register <name>] [-q|--query <kw>] [-n <limit>] [--json]}"
+    shift
+    PERIPH=""
+    REG=""
+    Q=""
+    LIMIT="20"
+    RAW_JSON="0"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -p|--peripheral) PERIPH="${2:?Missing value for $1}"; shift 2 ;;
+        -r|--register) REG="${2:?Missing value for $1}"; shift 2 ;;
+        -q|--query) Q="${2:?Missing value for $1}"; shift 2 ;;
+        -n|--limit) LIMIT="${2:?Missing value for $1}"; shift 2 ;;
+        --json) RAW_JSON="1"; shift ;;
+        *) die "Unknown option for registers: $1" ;;
+      esac
+    done
+    U="$(detect_url)"
+    ARGS=(--get --data-urlencode "device=$DEV" --data-urlencode "limit=$LIMIT")
+    [[ -n "$PERIPH" ]] && ARGS+=(--data-urlencode "peripheral=$PERIPH")
+    [[ -n "$REG" ]] && ARGS+=(--data-urlencode "register=$REG")
+    [[ -n "$Q" ]] && ARGS+=(--data-urlencode "q=$Q")
+    if [[ "$RAW_JSON" == "1" ]]; then
+      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/registers" | python3 -m json.tool
+    else
+      curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/registers" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+regs = d.get("registers", [])
+if not regs:
+    periphs = d.get("peripherals", [])
+    if periphs:
+        print("No matching registers; indexed SVD peripherals for {}:".format(d.get("device")))
+        for p in periphs:
+            print("  - {}: base={} ({} registers)".format(p.get("peripheral"), p.get("base_address"), p.get("register_count")))
+    else:
+        print("No SVD registers found for device {} (matched={}).".format(d.get("device"), d.get("count", 0)))
+    sys.exit(0)
+
+print("Device: {} | Matched SVD Registers: {}".format(d.get("device"), d.get("count", len(regs))))
+print("-" * 78)
+for r in regs:
+    print("{}.{} @ {} (offset {}, {}b, {}, reset={})".format(
+        r.get("peripheral"), r.get("reg_name"), r.get("abs_address"),
+        r.get("address_offset"), r.get("size_bits"), r.get("access"), r.get("reset_value")
+    ))
+    if r.get("description"):
+        print("  Desc: {}".format(r.get("description")))
+    for f in r.get("fields", []):
+        fdesc = " — {}".format(f.get("description")) if f.get("description") else ""
+        print("    {:<8} {:<18} ({}){}".format(f.get("bits", ""), f.get("name", ""), f.get("access", ""), fdesc))
+'
+    fi
+    ;;
   search)
     Q="${1:?Please provide a search query}"
     shift
     DEV=""
     CAT=""
+    DTYPE=""
+    VER=""
     LIMIT="10"
     while [[ $# -gt 0 ]]; do
       case "$1" in
         -d|--device) DEV="${2:?}"; shift 2 ;;
         -c|--category) CAT="${2:?}"; shift 2 ;;
+        --type) DTYPE="${2:?}"; shift 2 ;;
+        --version) VER="${2:?}"; shift 2 ;;
         -n|--limit) LIMIT="${2:?}"; shift 2 ;;
         *) die "Unknown option: $1" ;;
       esac
@@ -150,19 +273,26 @@ else:
     ARGS=(--get --data-urlencode "q=$Q" --data-urlencode "limit=$LIMIT")
     [[ -n "$DEV" ]] && ARGS+=(--data-urlencode "device=$DEV")
     [[ -n "$CAT" ]] && ARGS+=(--data-urlencode "category=$CAT")
-    curl -fsS "${ARGS[@]}" "$U/api/search" | python3 -m json.tool
+    [[ -n "$DTYPE" ]] && ARGS+=(--data-urlencode "doc_type=$DTYPE")
+    [[ -n "$VER" ]] && ARGS+=(--data-urlencode "version=$VER")
+    curl -fsS "${CURL_AUTH[@]}" "${ARGS[@]}" "$U/api/search" | python3 -m json.tool
     ;;
   pages)
     DOC_ID="${1:?Please provide doc_id}"
     START="${2:?Please provide start_page}"
     END="${3:-$START}"
     U="$(detect_url)"
-    curl -fsS "$U/api/doc/${DOC_ID}/pages?start=${START}&end=${END}" | python3 -c '
+    DOC_ENC="$(urlencode "$DOC_ID")"
+    curl -fsS "${CURL_AUTH[@]}" "$U/api/doc/${DOC_ENC}/pages?start=${START}&end=${END}" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 for p in d.get("pages", []):
-    print("===== Page {} =====".format(p.get("page")))
+    sec = " [{}]".format(p.get("section")) if p.get("section") else ""
+    print("===== Page {}{} =====".format(p.get("page"), sec))
     print(p.get("content") or p.get("text", ""))
+for ew in d.get("errata_warnings", []):
+    periphs = ",".join(ew.get("matched_peripherals", []))
+    print("\n[ERRATA WARNING] {} p.{} ({}): {}".format(ew.get("filename"), ew.get("page"), periphs, ew.get("warning_snippet")))
 if "pages" not in d:
     print(json.dumps(d, ensure_ascii=False, indent=2))
 '
@@ -171,7 +301,7 @@ if "pages" not in d:
     U="$(detect_url)"
     RESCAN="false"
     [[ "${1:-}" == "--all" ]] && RESCAN="true"
-    curl -fsS -X POST -H "Content-Type: application/json" -d "{\"rescan_all\": ${RESCAN}}" "$U/api/ingest" | python3 -m json.tool
+    curl -fsS "${CURL_AUTH[@]}" -X POST -H "Content-Type: application/json" -d "{\"rescan_all\": ${RESCAN}}" "$U/api/ingest" | python3 -m json.tool
     ;;
   push)
     [[ $# -gt 0 ]] || die "Please provide at least one file or directory path"
@@ -186,12 +316,17 @@ if "pages" not in d:
         *) TARGETS+=("$1"); shift ;;
       esac
     done
-    python3 - "$U" "$HINT_CAT" "$HINT_DEV" "${TARGETS[@]}" <<'PY'
-import json, os, subprocess, sys
+    _HW_DOCS_INTERNAL_TOKEN="$AUTH_TOKEN" python3 - "$U" "$HINT_CAT" "$HINT_DEV" "${TARGETS[@]}" <<'PY'
+import json, os, sys, urllib.error, urllib.request, uuid
 
 base_url, hint_cat, hint_dev = sys.argv[1], sys.argv[2], sys.argv[3]
 targets = sys.argv[4:]
-ALLOWED = {".pdf", ".md", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".csv", ".zip"}
+auth_token = os.environ.get("_HW_DOCS_INTERNAL_TOKEN", "").strip()
+
+ALLOWED = {
+    ".pdf", ".md", ".txt", ".png", ".jpg", ".jpeg", ".webp",
+    ".csv", ".svd", ".kicad_sch", ".kicad_sym", ".zip",
+}
 
 files = []
 for t in targets:
@@ -210,21 +345,47 @@ for t in targets:
         print(f"Skipping missing path: {t}", file=sys.stderr)
 
 if not files:
-    print("No supported files found (pdf/md/txt/png/jpg/webp/csv/zip)", file=sys.stderr)
+    print("No supported files found (pdf/md/txt/csv/svd/kicad_sch/kicad_sym/png/jpg/webp/zip)", file=sys.stderr)
     sys.exit(1)
+
+def upload_multipart(url: str, filepath: str, fields: dict[str, str], token: str) -> dict:
+    boundary = f"----hwdocs{uuid.uuid4().hex}"
+    body = bytearray()
+    for k, v in fields.items():
+        if not v:
+            continue
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(f'Content-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+    fname = os.path.basename(filepath).replace('"', "_")
+    body.extend(f"--{boundary}\r\n".encode("utf-8"))
+    body.extend(
+        f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+    )
+    with open(filepath, "rb") as fh:
+        body.extend(fh.read())
+    body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(body)),
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 print(f"Uploading {len(files)} file(s) to {base_url} ...")
 ok = dup = fail = 0
 for idx, f in enumerate(files, 1):
-    cmd = ["curl", "-fsS", "--connect-timeout", "5", "--max-time", "90", "-X", "POST", "-F", f"file=@{f}"]
-    if hint_cat:
-        cmd += ["-F", f"hint_category={hint_cat}"]
-    if hint_dev:
-        cmd += ["-F", f"hint_device={hint_dev}"]
-    cmd.append(f"{base_url}/api/upload")
     try:
-        out = subprocess.check_output(cmd, text=True)
-        res = json.loads(out)
+        res = upload_multipart(
+            f"{base_url}/api/upload",
+            f,
+            {"hint_category": hint_cat, "hint_device": hint_dev},
+            auth_token,
+        )
         items = res.get("results", [res]) if isinstance(res, dict) else [res]
         for it in items:
             if it.get("duplicate"):
@@ -236,11 +397,17 @@ for idx, f in enumerate(files, 1):
             else:
                 ok += 1
                 print(f"[{idx}/{len(files)}] INGESTED: {os.path.basename(f)} -> {it.get('category', '')}/{it.get('device', '')}/{it.get('filename', '')}")
+    except urllib.error.HTTPError as e:
+        fail += 1
+        detail = e.read().decode("utf-8", errors="replace")[:240]
+        print(f"[{idx}/{len(files)}] FAILED: {f} (HTTP {e.code}: {detail})", file=sys.stderr)
     except Exception as e:
         fail += 1
         print(f"[{idx}/{len(files)}] FAILED: {f} ({e})", file=sys.stderr)
 
 print(f"\nDone: ingested={ok}, duplicates={dup}, failed={fail}. Web UI: {base_url}/")
+if fail > 0 and ok == 0 and dup == 0:
+    sys.exit(1)
 PY
     ;;
   *)

@@ -1,47 +1,140 @@
 """
-FastAPI REST + Streamable HTTP MCP JSON-RPC 2.0 (/mcp) + Web Console for Hardware Docs Library.
+FastAPI REST + Stateless Streamable HTTP MCP (/mcp, 2024-11-05 .. 2026-07-28) + Web Console for Hardware Docs Library v2.0.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
+import hmac
 import json
 import os
 from typing import Any
+import urllib.parse
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from engine import CATEGORIES, DOCS_DIR, HardwareDocsEngine, now_iso
+from engine import (
+    CATEGORIES,
+    DOCS_DIR,
+    EMBEDDING_PROVIDER,
+    ENABLE_OCR,
+    HardwareDocsEngine,
+    get_kicad_parser_name,
+    get_svd_parser_name,
+    now_iso,
+    np as _engine_np,
+)
 from ui import INDEX_HTML
 
+try:
+    import watchfiles
+except ImportError:  # pragma: no cover
+    watchfiles = None  # type: ignore[assignment]
+
+
 SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL_SECONDS") or os.environ.get("SCAN_INTERVAL") or "20")
+FALLBACK_POLL_SECONDS = int(os.environ.get("FALLBACK_POLL_SECONDS") or "180")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+
+# Security & DNS-rebinding guards (optional, off by default for zero-friction LAN usage)
+MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+PROTECT_REST_MUTATIONS = os.environ.get("PROTECT_REST_MUTATIONS", "0").strip().lower() in {"1", "true", "yes", "on"}
+MCP_ALLOWED_HOSTS = {
+    h.strip().lower() for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
+}
+MCP_ALLOWED_ORIGINS = {
+    o.strip().lower().rstrip("/") for o in os.environ.get("MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()
+}
+
+DOC_TYPES = ["datasheet", "trm", "errata", "schematic", "pinout", "appnote", "guide", "svd", "doc"]
+QUADRANTS = ["TL", "TR", "BL", "BR", "TOP", "BOTTOM", "LEFT", "RIGHT", "CENTER"]
+
 engine = HardwareDocsEngine()
 
 
-async def _inbox_watcher():
-    while True:
-        try:
-            await asyncio.to_thread(engine.scan_inbox, 2.0)
-        except Exception as e:
-            print(f"[{now_iso()}] [watcher] error: {type(e).__name__}: {e}", flush=True)
-        await asyncio.sleep(SCAN_INTERVAL)
+# ---------- Hybrid Inbox Watcher (watchfiles event stream + NAS NFS/SMB fallback poll) ----------
+
+async def _hybrid_inbox_watcher() -> None:
+    """
+    Combines `watchfiles.awatch` (instant OS event notification on local disks, honoring WATCHFILES_FORCE_POLLING)
+    with a periodic reconciliation poll because Linux `inotify` silently drops events across NAS SMB/NFS bind mounts.
+    """
+    inbox_dir = os.path.join(DOCS_DIR, "99-inbox")
+    os.makedirs(inbox_dir, exist_ok=True)
+
+    async def _poll_loop(interval: int) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(engine.scan_inbox, 1.5)
+            except Exception as e:
+                print(f"[{now_iso()}] [watcher-poll] error: {type(e).__name__}: {e}", flush=True)
+            await asyncio.sleep(max(5, interval))
+
+    if watchfiles is None:
+        await _poll_loop(SCAN_INTERVAL)
+        return
+
+    async def _event_loop() -> None:
+        force_poll = os.environ.get("WATCHFILES_FORCE_POLLING", "").strip().lower() in {"1", "true", "yes"}
+        while True:
+            try:
+                async for _changes in watchfiles.awatch(
+                    inbox_dir,
+                    debounce=1200,
+                    step=350,
+                    force_polling=force_poll or None,
+                ):
+                    await asyncio.to_thread(engine.scan_inbox, 0.8)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"[{now_iso()}] [watcher-event] fallback ({type(e).__name__}: {e})", flush=True)
+                await asyncio.sleep(SCAN_INTERVAL)
+
+    await asyncio.gather(_event_loop(), _poll_loop(FALLBACK_POLL_SECONDS))
+
+
+_sync_state: dict[str, Any] = {
+    "status": "starting",
+    "started_at": None,
+    "finished_at": None,
+    "error": None,
+}
+
+
+async def _run_initial_sync() -> None:
+    _sync_state["status"] = "syncing"
+    _sync_state["started_at"] = now_iso()
+    _sync_state["error"] = None
+    try:
+        await asyncio.to_thread(engine.sync_all, True)
+        _sync_state["status"] = "ready"
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        _sync_state["status"] = "error"
+        _sync_state["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        _sync_state["finished_at"] = now_iso()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await asyncio.to_thread(engine.sync_all, True)
-    task = asyncio.create_task(_inbox_watcher())
+    # Run initial sync in background so /health responds immediately (prevents Docker healthcheck loops on large NAS libraries)
+    init_task = asyncio.create_task(_run_initial_sync())
+    watcher_task = asyncio.create_task(_hybrid_inbox_watcher())
     try:
         yield
     finally:
-        task.cancel()
+        init_task.cancel()
+        watcher_task.cancel()
 
 
-app = FastAPI(title="HW-Docs Hardware Library & MCP Server", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="HW-Docs Hardware Library & MCP Server", version="2.0.0", lifespan=lifespan)
 
 
 def _base_url(request: Request) -> str:
@@ -54,6 +147,38 @@ def _base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _verify_security_guards(request: Request, require_token: bool = False) -> Response | None:
+    """Validate Host/Origin (DNS-rebinding defense) and optional Bearer MCP_AUTH_TOKEN."""
+    if MCP_ALLOWED_HOSTS:
+        raw_host = (request.headers.get("host") or "").strip()
+        parsed_host = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").strip().lower()
+        allowed_hosts = MCP_ALLOWED_HOSTS | {"127.0.0.1", "localhost", "::1", "testserver"}
+        if parsed_host and parsed_host not in allowed_hosts:
+            return JSONResponse({"error": f"Disallowed Host header '{parsed_host}'"}, status_code=403)
+
+    if MCP_ALLOWED_ORIGINS:
+        origin = (request.headers.get("origin") or "").strip().lower().rstrip("/")
+        if origin and origin not in MCP_ALLOWED_ORIGINS:
+            return JSONResponse({"error": f"Disallowed Origin '{origin}'"}, status_code=403)
+
+    if require_token and MCP_AUTH_TOKEN:
+        auth = request.headers.get("authorization") or ""
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token or not hmac.compare_digest(token, MCP_AUTH_TOKEN):
+            return JSONResponse(
+                {"error": "Unauthorized: valid Bearer token required"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return None
+
+
+# Short-circuit OAuth discovery probes cleanly when operating in simple LAN / Bearer-token mode
+@app.get("/.well-known/{path:path}")
+def well_known_short_circuit(path: str):
+    return Response(status_code=404)
+
+
 # ---------- Web UI & Health ----------
 
 @app.get("/", response_class=HTMLResponse)
@@ -64,11 +189,35 @@ def index():
 @app.get("/health")
 def health():
     cat = engine.get_catalog()
+    if engine._simple_fts_available:
+        fts_tok = "simple"
+    elif engine._jieba_available:
+        fts_tok = "jieba+unicode61+trigram"
+    else:
+        fts_tok = "unicode61+trigram"
+    vec_backend = (
+        "sqlite-vec"
+        if engine._sqlite_vec_available
+        else ("numpy" if _engine_np is not None else "python")
+    )
     return {
         "status": "ok",
+        "version": "2.0.0",
+        "sync_status": _sync_state["status"],
         "time": now_iso(),
         "total_devices": cat.get("total_devices", 0),
         "total_docs": cat.get("total_docs", 0),
+        "capabilities": {
+            "fts_tokenizer": fts_tok,
+            "svd_parser": get_svd_parser_name(),
+            "kicad_parser": get_kicad_parser_name(),
+            "vector_backend": vec_backend,
+            "sqlite_vec": engine._sqlite_vec_available,
+            "embedding_provider": EMBEDDING_PROVIDER if engine._embedder.enabled else "none",
+            "ocr_enabled": ENABLE_OCR,
+            "watchfiles": watchfiles is not None,
+            "auth_required": bool(MCP_AUTH_TOKEN),
+        },
     }
 
 
@@ -87,15 +236,50 @@ def api_card(device: str):
     return card
 
 
+@app.get("/api/doc/{doc_id}/toc")
+def api_doc_toc(
+    doc_id: str,
+    max_level: int | None = Query(default=None, ge=1, le=8),
+    parent_id: str | None = Query(default=None),
+):
+    toc = engine.get_toc(doc_id, max_level=max_level, parent_id=parent_id)
+    if not toc:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+    return toc
+
+
+@app.get("/api/registers")
+def api_registers(
+    device: str = Query(..., min_length=1),
+    peripheral: str | None = Query(default=None),
+    register: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    return engine.lookup_register(device=device, peripheral=peripheral, register=register, query=q, limit=limit)
+
+
 @app.get("/api/search")
 def api_search(
     request: Request,
     q: str = Query(..., min_length=1),
     category: str | None = Query(default=None),
     device: str | None = Query(default=None),
+    doc_type: str | None = Query(default=None),
+    version: str | None = Query(default=None),
+    include_errata: bool = Query(default=True),
     limit: int = Query(default=10, ge=1, le=50),
 ):
-    results = engine.search(q, category=category, device=device, limit=limit, base_url=_base_url(request))
+    results = engine.search(
+        q,
+        category=category,
+        device=device,
+        limit=limit,
+        base_url=_base_url(request),
+        doc_type=doc_type,
+        version=version,
+        include_errata=include_errata,
+    )
     return {"query": q, "count": len(results), "results": results}
 
 
@@ -105,28 +289,78 @@ def api_doc_pages(
     doc_id: str,
     start: int = Query(default=1, ge=1),
     end: int | None = Query(default=None, ge=1),
+    include_errata: bool = Query(default=True),
 ):
-    data = engine.read_pages(doc_id, start_page=start, end_page=end, base_url=_base_url(request))
+    data = engine.read_pages(
+        doc_id,
+        start_page=start,
+        end_page=end,
+        base_url=_base_url(request),
+        include_errata=include_errata,
+    )
     if not data:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
     return data
 
 
 @app.get("/api/doc/{doc_id}/page/{page}.png")
-def api_doc_page_png(doc_id: str, page: int):
-    png = engine.render_page_png(doc_id, page=page, dpi=150)
+def api_doc_page_png(doc_id: str, page: int, dpi: int = Query(default=150, ge=72, le=600)):
+    png = engine.render_page_png(doc_id, page=page, dpi=dpi)
     if not png:
         raise HTTPException(status_code=404, detail="Page image not available")
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
 
 
+@app.get("/api/doc/{doc_id}/page/{page}/region.png")
+def api_doc_region_png(
+    doc_id: str,
+    page: int,
+    bbox: str | None = Query(default=None, description="Comma-separated normalized x0,y0,x1,y1 in [0..1]"),
+    quadrant: str | None = Query(default=None),
+    focus: str | None = Query(default=None),
+    highlight: str | None = Query(default=None),
+    dpi: int = Query(default=350, ge=72, le=600),
+):
+    parsed_bbox: list[float] | None = None
+    if bbox:
+        try:
+            vals = [float(x.strip()) for x in bbox.split(",")]
+            if len(vals) != 4:
+                raise ValueError("need 4 numbers")
+            parsed_bbox = vals
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid bbox; expected 'x0,y0,x1,y1' in [0.0..1.0]")
+
+    res = engine.render_region_png(
+        doc_id=doc_id,
+        page=page,
+        bbox=parsed_bbox,
+        quadrant=quadrant,
+        focus_query=focus,
+        highlight_query=highlight,
+        dpi=dpi,
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Region render unavailable for document/page")
+    return Response(
+        content=res["png_bytes"],
+        media_type=res.get("mime_type", "image/png"),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
 @app.post("/api/upload")
 async def api_upload(
+    request: Request,
     files: list[UploadFile] | None = File(default=None),
     file: UploadFile | None = File(default=None),
     hint_category: str | None = Form(default=None),
     hint_device: str | None = Form(default=None),
 ):
+    denied = _verify_security_guards(request, require_token=PROTECT_REST_MUTATIONS)
+    if denied:
+        return denied
+
     uploads: list[UploadFile] = []
     if files:
         uploads.extend(files)
@@ -172,7 +406,10 @@ class IngestBody(BaseModel):
 
 
 @app.post("/api/ingest")
-async def api_ingest(body: IngestBody | None = None):
+async def api_ingest(request: Request, body: IngestBody | None = None):
+    denied = _verify_security_guards(request, require_token=PROTECT_REST_MUTATIONS)
+    if denied:
+        return denied
     rescan_all = body.rescan_all if body is not None else True
     out = await asyncio.to_thread(engine.sync_all, rescan_all)
     return {"ok": True, **out}
@@ -185,7 +422,10 @@ class ReclassifyBody(BaseModel):
 
 
 @app.post("/api/reclassify")
-async def api_reclassify(body: ReclassifyBody):
+async def api_reclassify(request: Request, body: ReclassifyBody):
+    denied = _verify_security_guards(request, require_token=PROTECT_REST_MUTATIONS)
+    if denied:
+        return denied
     try:
         out = await asyncio.to_thread(engine.reclassify, body.doc_id, body.category, body.device)
     except ValueError as e:
@@ -198,65 +438,88 @@ async def api_reclassify(body: ReclassifyBody):
 
 
 @app.delete("/api/doc/{doc_id}")
-async def api_delete_doc(doc_id: str):
+async def api_delete_doc(request: Request, doc_id: str):
+    denied = _verify_security_guards(request, require_token=PROTECT_REST_MUTATIONS)
+    if denied:
+        return denied
     out = await asyncio.to_thread(engine.delete_doc, doc_id)
     if not out:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
     return out
 
 
-# ---------- Standard MCP JSON-RPC 2.0 (Streamable HTTP) ----------
+# ---------- MCP Protocol (Stateless Streamable HTTP, 2024-11-05 .. 2026-07-28) ----------
+
+SERVER_INSTRUCTIONS = (
+    "Hardware Datasheet & Schematic Verification Workflow:\n"
+    "1. Call `hw_catalog` or `hw_get_card(device)` first to inspect available datasheets, TRMs, Errata, SVD, and schematics.\n"
+    "2. Navigate large TRMs via `hw_get_toc(doc_id, max_level=2)` or search directly with `hw_search` (supports hex addresses, register substrings, and ZH/EN keywords).\n"
+    "3. Read exact pages via `hw_read_pages` (check any attached `errata_warnings` before recommending peripheral settings).\n"
+    "4. For dense schematics or pinout diagrams where 150 DPI blurs labels, call `hw_render_region` at 300-600 DPI with `focus_query`, `quadrant`, or `bbox`.\n"
+    "5. When `.svd` is indexed for a chip, call `hw_lookup_register` for exact bitfield offsets and reset values."
+)
+
+READONLY_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "idempotentHint": True,
+    "destructiveHint": False,
+    "openWorldHint": False,
+}
 
 MCP_TOOLS = [
     {
         "name": "hw_catalog",
-        "description": (
-            "List all indexed hardware devices and documents (L1 catalog) in the self-hosted hardware datasheet library. "
-            "Always query real datasheets via hw_catalog / hw_search before answering pinout, register, or electrical-spec questions."
-        ),
+        "description": "List indexed hardware devices and documents (L1 catalog), including has_errata and has_svd flags.",
+        "annotations": READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "category": {
-                    "type": "string",
-                    "description": "Optional category filter (01-mcu-soc / 02-boards / 03-sensors-ic / 04-protocols-std / 05-eda-assets / 06-misc)",
-                    "enum": CATEGORIES,
-                }
+                "category": {"type": "string", "description": "Optional category filter", "enum": CATEGORIES}
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "hw_get_card",
-        "description": (
-            "Fetch the L2 quick-reference README.md card (doc list, doc_id, summary, PDF bookmark page map, and manual notes) "
-            "for a hardware device. Read the card first to locate chapters, then call hw_read_pages for exact pages."
-        ),
+        "description": "Fetch L2 device quick-reference card (doc_id list, summary, top-level chapter skeleton, SVD overview, and manual notes).",
+        "annotations": READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "device": {
-                    "type": "string",
-                    "description": "Device slug or model keyword, e.g. esp32-s3-wroom-1, ina226",
-                }
+                "device": {"type": "string", "description": "Device slug or model alias, e.g. esp32-s3, stm32h743, ina226"}
             },
             "required": ["device"],
             "additionalProperties": False,
         },
     },
     {
-        "name": "hw_search",
-        "description": (
-            "Full-text page-level SQLite FTS5 search across all indexed hardware PDFs/docs (pinouts, Strapping Pins, GPIOs, "
-            "registers, I2C addresses, electrical specs). Returns doc_id, exact page number, snippet, and PNG preview URL."
-        ),
+        "name": "hw_get_toc",
+        "description": "Retrieve untruncated hierarchical Table of Contents (`node_id`, `start_page`, `end_page`, `has_tables`) for tree-based TRM/datasheet navigation.",
+        "annotations": READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query, e.g. 'Strapping Pin', '0x40', 'INA226 alert'"},
-                "category": {"type": "string", "description": "Optional category filter", "enum": CATEGORIES},
-                "device": {"type": "string", "description": "Optional device slug filter, e.g. esp32-s3-wroom-1"},
-                "limit": {"type": "integer", "description": "Maximum results to return (default 10, max 50)", "default": 10},
+                "doc_id": {"type": "string", "description": "Document ID from hw_catalog or hw_get_card"},
+                "max_level": {"type": "integer", "description": "Max heading depth (e.g. 2 for chapter overview)", "minimum": 1, "maximum": 8},
+                "parent_id": {"type": "string", "description": "Expand subtree under a specific node_id, e.g. 'n6'"},
+            },
+            "required": ["doc_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hw_search",
+        "description": "Hybrid Contextual BM25 + Trigram (+ optional vector) page search across datasheets, TRMs, schematics, and errata. Automatically attaches `errata_warnings` when peripheral bugs exist.",
+        "annotations": READONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keywords, pin/register name, hex address, or ZH/EN hardware term"},
+                "category": {"type": "string", "enum": CATEGORIES},
+                "device": {"type": "string", "description": "Optional device slug filter"},
+                "doc_type": {"type": "string", "enum": DOC_TYPES, "description": "Optional doc type filter"},
+                "version": {"type": "string", "description": "Optional doc version filter, e.g. 'v1.5'"},
+                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -264,34 +527,120 @@ MCP_TOOLS = [
     },
     {
         "name": "hw_read_pages",
-        "description": (
-            "Read exact page text (start_page to end_page, up to 8 pages per call) and 150 DPI PNG preview URLs "
-            "for a given doc_id without flooding the LLM context window with an entire datasheet."
-        ),
+        "description": "Read exact page text (up to 8 pages) with section breadcrumbs and automatic same-device Silicon Errata warnings. Set `include_images=true` only when visual inspection of 1-2 pages is needed.",
+        "annotations": READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "doc_id": {"type": "string", "description": "Document ID from hw_catalog / hw_get_card / hw_search"},
-                "start_page": {"type": "integer", "description": "1-based start page", "minimum": 1},
-                "end_page": {"type": "integer", "description": "1-based end page (optional, defaults to start_page; max 8 pages per call)", "minimum": 1},
+                "doc_id": {"type": "string", "description": "Document ID"},
+                "start_page": {"type": "integer", "minimum": 1},
+                "end_page": {"type": "integer", "minimum": 1, "description": "Inclusive end page (max 8 pages)"},
+                "include_images": {"type": "boolean", "default": False, "description": "Attach native ImageContent PNGs (capped at first 2 pages to save context)"},
             },
             "required": ["doc_id", "start_page"],
             "additionalProperties": False,
         },
     },
     {
-        "name": "hw_ingest",
-        "description": (
-            "Trigger immediate scanning of 99-inbox/ (auto-classification, SHA256 dedup, L1/L2/L3 index update); "
-            "set rescan_all=true to also incrementally sync the entire library."
-        ),
+        "name": "hw_render_region",
+        "description": "High-DPI (300-600 DPI) ROI zoom/crop on dense schematics, pinouts, or timing waveforms. Returns native MCP ImageContent PNG with optional text-match highlight boxes.",
+        "annotations": READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "rescan_all": {"type": "boolean", "description": "Also incrementally rescan 01-*..06-* directories (default true)", "default": True}
+                "doc_id": {"type": "string", "description": "PDF or image doc_id"},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "focus_query": {"type": "string", "description": "Auto-center crop around text on vector PDF (e.g. 'U3', 'GPIO45', 'R12')"},
+                "quadrant": {"type": "string", "enum": QUADRANTS, "description": "Named overlapping region when bbox is unknown"},
+                "bbox": {
+                    "type": "array",
+                    "items": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Normalized [x0, y0, x1, y1] in [0.0..1.0]",
+                },
+                "highlight_query": {"type": "string", "description": "Optional net/pin string to highlight in amber on the rendered PNG"},
+                "dpi": {"type": "integer", "default": 350, "minimum": 100, "maximum": 600},
+            },
+            "required": ["doc_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hw_lookup_register",
+        "description": "Deterministic CMSIS-SVD register, address offset, reset value, and bitfield lookup for devices with indexed `.svd` files.",
+        "annotations": READONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": {"type": "string", "description": "Device slug, e.g. stm32h743, esp32-s3"},
+                "peripheral": {"type": "string", "description": "Optional peripheral name, e.g. GPIOA, I2C1"},
+                "register": {"type": "string", "description": "Optional register name or substring, e.g. MODER, CR1"},
+                "query": {"type": "string", "description": "Optional keyword or hex address filter"},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            },
+            "required": ["device"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "hw_ingest",
+        "description": "Trigger immediate scanning of 99-inbox/ (PDF/MD/CSV/Image/SVD/KiCad/ZIP) and optional incremental library sync.",
+        "annotations": {
+            "readOnlyHint": False,
+            "idempotentHint": True,
+            "destructiveHint": False,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rescan_all": {"type": "boolean", "default": True}
             },
             "additionalProperties": False,
         },
+    },
+]
+
+MCP_RESOURCES = [
+    {
+        "uri": "hw://guide/usage",
+        "name": "Hardware Docs Retrieval & Verification Guide",
+        "mimeType": "text/markdown",
+        "description": "Recommended L1 -> L2/TOC -> L3 -> High-DPI ROI & Errata verification workflow.",
+    },
+    {
+        "uri": "hw://catalog",
+        "name": "Hardware Library L1 Catalog",
+        "mimeType": "application/json",
+        "description": "Full list of indexed MCUs, boards, sensors/ICs, protocols, and EDA assets.",
+    },
+]
+
+MCP_RESOURCE_TEMPLATES = [
+    {
+        "uriTemplate": "hw://device/{device}/card",
+        "name": "Device L2 Quick-Reference Card",
+        "mimeType": "text/markdown",
+        "description": "L2 README.md card including document IDs, chapter skeleton, SVD summary, and preserved manual notes.",
+    }
+]
+
+MCP_PROMPTS = [
+    {
+        "name": "hardware_pin_and_errata_check",
+        "description": "Verify pin multiplexing, strapping/boot constraints, voltage tolerances, and silicon errata for a target MCU/IC.",
+        "arguments": [
+            {"name": "device", "description": "Target chip or board slug", "required": True},
+            {"name": "pins_or_peripherals", "description": "Pins or peripherals to verify (e.g. 'GPIO0, GPIO45, I2C1')", "required": True},
+        ],
+    },
+    {
+        "name": "schematic_bringup_review",
+        "description": "Audit a board schematic PDF or KiCad file against its MCU/PMIC datasheets using high-DPI ROI crops.",
+        "arguments": [
+            {"name": "board_device", "description": "Board slug in 02-boards", "required": True},
+        ],
     },
 ]
 
@@ -305,18 +654,26 @@ def _rpc_err(req_id: Any, code: int, message: str) -> JSONResponse:
 
 
 @app.get("/mcp")
-def mcp_info():
+def mcp_info(request: Request):
+    denied = _verify_security_guards(request, require_token=True)
+    if denied:
+        return denied
     return {
         "name": "hw-docs",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "transport": "streamable-http",
-        "protocolVersion": "2024-11-05",
+        "stateless": True,
+        "supportedProtocolVersions": ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"],
         "tools": [t["name"] for t in MCP_TOOLS],
     }
 
 
 @app.post("/mcp")
 async def mcp_endpoint(request: Request):
+    denied = _verify_security_guards(request, require_token=True)
+    if denied:
+        return denied
+
     try:
         payload = await request.json()
     except Exception:
@@ -329,18 +686,22 @@ async def mcp_endpoint(request: Request):
     method = payload.get("method", "")
     params = payload.get("params") or {}
 
-    # Notifications have no id and expect 202 Accepted with empty body
     if method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
         return Response(status_code=202)
 
     if method == "initialize":
-        client_ver = params.get("protocolVersion") or "2024-11-05"
+        client_ver = params.get("protocolVersion") or "2025-06-18"
         return _rpc_ok(
             req_id,
             {
                 "protocolVersion": client_ver,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "hw-docs", "version": "1.0.0"},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
+                "serverInfo": {"name": "hw-docs", "version": "2.0.0"},
+                "instructions": SERVER_INSTRUCTIONS,
             },
         )
 
@@ -350,61 +711,216 @@ async def mcp_endpoint(request: Request):
     if method == "tools/list":
         return _rpc_ok(req_id, {"tools": MCP_TOOLS})
 
+    if method == "resources/list":
+        return _rpc_ok(req_id, {"resources": MCP_RESOURCES})
+
+    if method == "resources/templates/list":
+        return _rpc_ok(req_id, {"resourceTemplates": MCP_RESOURCE_TEMPLATES})
+
+    if method == "resources/read":
+        uri = str(params.get("uri", "")).strip()
+        if uri == "hw://guide/usage":
+            return _rpc_ok(
+                req_id,
+                {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": SERVER_INSTRUCTIONS}]},
+            )
+        if uri == "hw://catalog":
+            cat = await asyncio.to_thread(engine.get_catalog)
+            return _rpc_ok(
+                req_id,
+                {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(cat, ensure_ascii=False, indent=2)}]},
+            )
+        if uri.startswith("hw://device/") and uri.endswith("/card"):
+            dev = urllib.parse.unquote(uri[len("hw://device/") : -len("/card")]).strip("/")
+            card = await asyncio.to_thread(engine.get_card, dev)
+            if not card:
+                return _rpc_err(req_id, -32002, f"Resource not found: {uri}")
+            return _rpc_ok(
+                req_id,
+                {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": card["readme_md"]}]},
+            )
+        return _rpc_err(req_id, -32002, f"Unknown resource URI: {uri}")
+
+    if method == "prompts/list":
+        return _rpc_ok(req_id, {"prompts": MCP_PROMPTS})
+
+    if method == "prompts/get":
+        pname = params.get("name")
+        pargs = params.get("arguments") or {}
+        if pname == "hardware_pin_and_errata_check":
+            dev = pargs.get("device", "<device>")
+            targets = pargs.get("pins_or_peripherals", "<pins>")
+            prompt_txt = (
+                f"Verify `{targets}` on hardware device `{dev}` using hw-docs:\n"
+                f"1. Call `hw_get_card(device='{dev}')` to locate datasheet, TRM, errata, and SVD docs.\n"
+                f"2. Search pin definitions, strapping/reset states, and electrical limits via `hw_search` and `hw_read_pages`.\n"
+                f"3. Check any `errata_warnings` returned (and search `doc_type='errata'` if present) plus `hw_lookup_register` if `.svd` is available.\n"
+                f"4. Cite exact document filenames, page numbers, and voltage/test conditions."
+            )
+            return _rpc_ok(
+                req_id,
+                {
+                    "description": f"Pinout & errata audit for {dev}",
+                    "messages": [{"role": "user", "content": {"type": "text", "text": prompt_txt}}],
+                },
+            )
+        if pname == "schematic_bringup_review":
+            brd = pargs.get("board_device", "<board>")
+            prompt_txt = (
+                f"Audit board schematic `{brd}` using hw-docs:\n"
+                f"1. Call `hw_get_card(device='{brd}')` to find schematic PDF or KiCad netlist docs.\n"
+                f"2. Read schematic text/netlists with `hw_read_pages`, and use `hw_render_region(..., dpi=400, focus_query=...)` "
+                f"to zoom into power rails, boot/strapping resistors, I2C pull-ups, and crystal load capacitors."
+            )
+            return _rpc_ok(
+                req_id,
+                {
+                    "description": f"Schematic bring-up review for {brd}",
+                    "messages": [{"role": "user", "content": {"type": "text", "text": prompt_txt}}],
+                },
+            )
+        return _rpc_err(req_id, -32601, f"Unknown prompt: {pname}")
+
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
         base = _base_url(request)
         try:
             if name == "hw_catalog":
-                data = engine.get_catalog(category=args.get("category"))
-            elif name == "hw_get_card":
+                data = await asyncio.to_thread(engine.get_catalog, args.get("category"))
+                return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
+
+            if name == "hw_get_card":
                 dev = str(args.get("device", "")).strip()
                 if not dev:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'device'"}], "isError": True})
-                data = engine.get_card(dev)
+                data = await asyncio.to_thread(engine.get_card, dev)
                 if not data:
-                    return _rpc_ok(req_id, {"content": [{"type": "text", "text": f"Device '{dev}' not found in hardware catalog."}], "isError": True})
-            elif name == "hw_search":
+                    avail = [d["device"] for d in (await asyncio.to_thread(engine.get_catalog)).get("devices", [])[:25]]
+                    hint = f" Available devices include: {', '.join(avail)}" if avail else ""
+                    return _rpc_ok(req_id, {"content": [{"type": "text", "text": f"Device '{dev}' not found.{hint}"}], "isError": True})
+                return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
+
+            if name == "hw_get_toc":
+                doc_id = str(args.get("doc_id", "")).strip()
+                if not doc_id:
+                    return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'doc_id'"}], "isError": True})
+                max_lvl = int(args["max_level"]) if args.get("max_level") is not None else None
+                parent_id = str(args["parent_id"]).strip() if args.get("parent_id") else None
+                data = await asyncio.to_thread(engine.get_toc, doc_id, max_lvl, parent_id)
+                if not data:
+                    return _rpc_ok(req_id, {"content": [{"type": "text", "text": f"Document '{doc_id}' not found."}], "isError": True})
+                return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
+
+            if name == "hw_search":
                 q = str(args.get("query", "")).strip()
                 if not q:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'query'"}], "isError": True})
-                hits = engine.search(
+                hits = await asyncio.to_thread(
+                    engine.search,
                     q,
-                    category=args.get("category"),
-                    device=args.get("device"),
-                    limit=int(args.get("limit", 10)),
-                    base_url=base,
+                    args.get("category"),
+                    args.get("device"),
+                    int(args.get("limit", 10)),
+                    base,
+                    args.get("doc_type"),
+                    args.get("version"),
                 )
                 data = {"query": q, "count": len(hits), "results": hits}
-            elif name == "hw_read_pages":
+                return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
+
+            if name == "hw_read_pages":
                 doc_id = str(args.get("doc_id", "")).strip()
                 if not doc_id:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'doc_id'"}], "isError": True})
                 start_p = int(args.get("start_page", 1))
                 end_p = int(args["end_page"]) if args.get("end_page") is not None else None
-                data = engine.read_pages(doc_id, start_page=start_p, end_page=end_p, base_url=base)
+                data = await asyncio.to_thread(engine.read_pages, doc_id, start_p, end_p, base)
                 if not data:
                     return _rpc_ok(req_id, {"content": [{"type": "text", "text": f"Document '{doc_id}' not found."}], "isError": True})
-            elif name == "hw_ingest":
+
+                content_blocks: list[dict[str, Any]] = [
+                    {"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}
+                ]
+                # Guard context size: attach at most 2 inline base64 PNGs per hw_read_pages call
+                if bool(args.get("include_images", False)):
+                    for pg_item in data.get("pages", [])[:2]:
+                        reg = await asyncio.to_thread(
+                            engine.render_region_png, doc_id, int(pg_item["page"]), None, None, None, None, 150
+                        )
+                        if reg and reg.get("png_bytes"):
+                            content_blocks.append(
+                                {
+                                    "type": "image",
+                                    "data": base64.b64encode(reg["png_bytes"]).decode("ascii"),
+                                    "mimeType": reg.get("mime_type", "image/png"),
+                                }
+                            )
+                return _rpc_ok(req_id, {"content": content_blocks, "isError": False})
+
+            if name == "hw_render_region":
+                doc_id = str(args.get("doc_id", "")).strip()
+                if not doc_id:
+                    return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'doc_id'"}], "isError": True})
+                pg = int(args.get("page", 1))
+                dpi = int(args.get("dpi", 350))
+                reg = await asyncio.to_thread(
+                    engine.render_region_png,
+                    doc_id=doc_id,
+                    page=pg,
+                    bbox=args.get("bbox"),
+                    quadrant=args.get("quadrant"),
+                    focus_query=args.get("focus_query"),
+                    highlight_query=args.get("highlight_query"),
+                    dpi=dpi,
+                )
+                if not reg or not reg.get("png_bytes"):
+                    return _rpc_ok(
+                        req_id,
+                        {"content": [{"type": "text", "text": f"Unable to render page {pg} for document '{doc_id}' (must be PDF or image)."}], "isError": True},
+                    )
+                png_bytes = reg.pop("png_bytes")
+                b_str = ",".join(str(x) for x in reg["normalized_bbox"])
+                reg["region_image_url"] = f"{base}/api/doc/{doc_id}/page/{pg}/region.png?bbox={b_str}&dpi={reg.get('effective_dpi', dpi)}"
+                return _rpc_ok(
+                    req_id,
+                    {
+                        "content": [
+                            {"type": "text", "text": json.dumps(reg, ensure_ascii=False, indent=2)},
+                            {
+                                "type": "image",
+                                "data": base64.b64encode(png_bytes).decode("ascii"),
+                                "mimeType": reg.get("mime_type", "image/png"),
+                            },
+                        ],
+                        "isError": False,
+                    },
+                )
+
+            if name == "hw_lookup_register":
+                dev = str(args.get("device", "")).strip()
+                if not dev:
+                    return _rpc_ok(req_id, {"content": [{"type": "text", "text": "Error: missing required parameter 'device'"}], "isError": True})
+                data = await asyncio.to_thread(
+                    engine.lookup_register,
+                    dev,
+                    args.get("peripheral"),
+                    args.get("register"),
+                    args.get("query"),
+                    int(args.get("limit", 20)),
+                )
+                return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
+
+            if name == "hw_ingest":
                 rescan = bool(args.get("rescan_all", True))
                 data = await asyncio.to_thread(engine.sync_all, rescan)
-            else:
-                return _rpc_err(req_id, -32601, f"Unknown tool: {name}")
+                return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
 
-            return _rpc_ok(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
-                    "isError": False,
-                },
-            )
+            return _rpc_err(req_id, -32601, f"Unknown tool: {name}")
         except Exception as e:
             return _rpc_ok(
                 req_id,
-                {
-                    "content": [{"type": "text", "text": f"Tool execution error: {type(e).__name__}: {e}"}],
-                    "isError": True,
-                },
+                {"content": [{"type": "text", "text": f"Tool execution error: {type(e).__name__}: {e}"}], "isError": True},
             )
 
     return _rpc_err(req_id, -32601, f"Method not found: {method}")

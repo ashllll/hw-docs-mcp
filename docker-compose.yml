@@ -7,23 +7,38 @@ services:
     image: hw-docs-mcp:local
     container_name: hw-docs-mcp
     restart: unless-stopped
-    # Standard port mapping (works on Linux, macOS, and Windows Docker Desktop).
-    # Tip for Linux / NAS hosts with 10GbE NICs (e.g., Aquantia AQC113C):
-    # If you experience slow transfers or TCP stalls over Docker bridge due to GRO/LRO,
-    # comment out `ports:` below and uncomment `network_mode: host` instead.
+    # Note: On Linux / NAS hosts with 10GbE NICs (e.g., Aquantia AQC113C) experiencing
+    # Docker bridge TCP stalls, uncomment `network_mode: host` and comment out `ports:`.
+    # network_mode: host
     ports:
       - "${HW_DOCS_PORT:-8091}:${PORT:-8091}"
-    # network_mode: host
     environment:
       TZ: ${TZ:-UTC}
       PORT: ${PORT:-8091}
       DOCS_DIR: /docs
       DATA_DIR: /data
       SCAN_INTERVAL_SECONDS: ${SCAN_INTERVAL_SECONDS:-20}
+      FALLBACK_POLL_SECONDS: ${FALLBACK_POLL_SECONDS:-180}
+      WATCHFILES_FORCE_POLLING: ${WATCHFILES_FORCE_POLLING:-}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      PROTECT_REST_MUTATIONS: ${PROTECT_REST_MUTATIONS:-0}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      RENDER_CACHE_MAX_MB: ${RENDER_CACHE_MAX_MB:-256}
+      MAX_RENDER_SIDE_PX: ${MAX_RENDER_SIDE_PX:-2400}
+      ENABLE_OCR: ${ENABLE_OCR:-1}
+      ENABLE_PDFPLUMBER_TABLES: ${ENABLE_PDFPLUMBER_TABLES:-0}
+      USE_JIEBA_TOKENIZER: ${USE_JIEBA_TOKENIZER:-1}
+      USE_SIMPLE_TOKENIZER: ${USE_SIMPLE_TOKENIZER:-0}
       LLM_API_BASE: ${LLM_API_BASE:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-none}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      VISUAL_RETRIEVER_URL: ${VISUAL_RETRIEVER_URL:-}
       SERVERCHAN_KEY: ${SERVERCHAN_KEY:-}
     volumes:
       - ${DOCS_DIR:-./hardware-docs}:/docs
@@ -34,7 +49,7 @@ services:
           "CMD",
           "python3",
           "-c",
-          "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8091\")}/health', timeout=3)",
+          "import os, urllib.request; p = os.environ.get('PORT', '8091'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3).read()",
         ]
       interval: 15s
       timeout: 5s

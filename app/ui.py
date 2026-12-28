@@ -1,276 +1,518 @@
-"""Minimal self-contained Web UI HTML (zero external CDNs)."""
+"""Self-contained Web Console (no external CDN dependencies) for hw-docs-mcp v2.0."""
 
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HW-Docs · Self-Hosted Hardware Datasheet Hub</title>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>HW-Docs 硬件文档库 &amp; MCP 控制台 v2</title>
 <style>
   :root {
-    --bg:#0f172a; --card:#1e293b; --card2:#162033; --border:#334155;
-    --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --green:#22c55e; --amber:#f59e0b; --red:#ef4444;
+    --bg: #0f172a; --card: #1e293b; --card2: #162033; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
   }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
-  header { padding:16px 24px; border-bottom:1px solid var(--border); background:#111c33; display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; align-items:center; }
-  header h1 { margin:0; font-size:18px; }
-  .sub { font-size:12px; color:var(--muted); }
-  main { max-width:1280px; margin:18px auto; padding:0 18px 40px; display:grid; gap:16px; }
-  .layout { display:grid; grid-template-columns:300px 1fr; gap:16px; align-items:start; }
-  @media (max-width:900px) { .layout { grid-template-columns:1fr; } }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
-  .card h2 { margin:0 0 12px; font-size:15px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
-  input[type=text], select { padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:13px; }
-  button { cursor:pointer; border:none; border-radius:6px; padding:7px 12px; font-size:12px; font-weight:600; background:var(--accent); color:#0b1120; }
-  button:hover { filter:brightness(1.08); }
-  button.sec { background:#334155; color:var(--text); }
-  button.sm { padding:4px 8px; font-size:11px; }
-  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  .badge { display:inline-block; font-size:11px; padding:2px 7px; border-radius:999px; background:rgba(56,189,248,.16); color:var(--accent); font-family:monospace; }
-  .badge.ok { background:rgba(34,197,94,.16); color:var(--green); }
-  .badge.warn { background:rgba(245,158,11,.16); color:var(--amber); }
-  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
-  .muted { color:var(--muted); font-size:12px; }
-  .dropzone { border:2px dashed var(--border); border-radius:8px; padding:16px; text-align:center; background:var(--card2); cursor:pointer; transition:.15s; }
-  .dropzone.drag { border-color:var(--accent); background:rgba(56,189,248,.08); }
-  .dev-item { padding:8px 10px; border-radius:6px; cursor:pointer; border:1px solid transparent; margin-bottom:4px; }
-  .dev-item:hover { background:var(--card2); border-color:var(--border); }
-  .dev-item.active { background:rgba(56,189,248,.14); border-color:var(--accent); }
-  .hit { border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:8px; background:var(--card2); }
-  pre { background:#0b1120; border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; white-space:pre-wrap; word-break:break-word; font-size:12px; margin:8px 0 0; max-height:460px; }
-  .modal { position:fixed; inset:0; background:rgba(0,0,0,.78); display:none; align-items:center; justify-content:center; padding:20px; z-index:99; }
-  .modal.open { display:flex; }
-  .modal-inner { background:var(--card); border:1px solid var(--border); border-radius:10px; max-width:92vw; max-height:92vh; overflow:auto; padding:14px; }
-  .modal-inner img { max-width:100%; height:auto; display:block; border-radius:6px; background:#fff; }
-  #toast { position:fixed; right:18px; bottom:18px; background:#22c55e; color:#052e16; padding:8px 14px; border-radius:8px; font-size:13px; font-weight:600; display:none; z-index:100; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.55;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding: 12px 22px; border-bottom: 1px solid var(--border); background: #0b1220;
+    position: sticky; top: 0; z-index: 20;
+  }
+  header h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: #1e293b; color: var(--accent); border: 1px solid #334155; }
+  .pill.ok { color: var(--ok); border-color: #166534; }
+  .pill.warn { color: var(--warn); border-color: #92400e; }
+  .token-input { width: 170px; padding: 5px 9px; font-size: 12px; }
+  .wrap { display: grid; grid-template-columns: 310px 1fr; gap: 18px; padding: 18px 22px; max-width: 1640px; margin: 0 auto; }
+  @media (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 15px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 15px; color: var(--accent); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dropzone {
+    border: 2px dashed #475569; border-radius: 10px; padding: 18px 12px; text-align: center;
+    cursor: pointer; transition: .15s; background: #0f172a80;
+  }
+  .dropzone.drag { border-color: var(--accent); background: #0ea5e920; }
+  .dropzone p { margin: 4px 0; color: var(--muted); font-size: 12.5px; }
+  .btn {
+    background: var(--accent); color: #082f49; border: none; border-radius: 7px;
+    padding: 6px 12px; font-weight: 600; cursor: pointer; font-size: 12.5px; white-space: nowrap;
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .btn.sec { background: #334155; color: var(--text); }
+  .btn.sm { padding: 4px 9px; font-size: 11.5px; }
+  .btn.warn { background: #78350f; color: #fde68a; }
+  input[type=text], input[type=password], select {
+    background: #0f172a; border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 7px 10px; font-size: 13px;
+  }
+  input[type=text], input[type=password] { width: 100%; }
+  .search-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .search-bar input { flex: 1; min-width: 180px; }
+  .search-bar select { width: auto; min-width: 125px; }
+  .cat-group { margin-bottom: 12px; }
+  .cat-title { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 8px 0 4px; }
+  .dev-item {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 9px; border-radius: 7px; cursor: pointer; font-size: 13px; margin-bottom: 2px;
+  }
+  .dev-item:hover, .dev-item.active { background: #334155; color: #fff; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: #0f172a; color: var(--muted); border: 1px solid #334155; }
+  .badge.ok { color: var(--ok); border-color: #166534; }
+  .badge.warn { color: var(--warn); border-color: #92400e; }
+  .badge.info { color: var(--accent); border-color: #0369a1; }
+  .hit { border: 1px solid var(--border); border-radius: 9px; padding: 11px 13px; margin-bottom: 10px; background: #0f172a80; }
+  .hit-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 5px; }
+  .hit-snip { font-size: 13px; color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+  .errata-box {
+    margin-top: 8px; padding: 7px 10px; border-radius: 7px;
+    background: #451a0366; border: 1px solid #92400e; font-size: 12px; color: #fde68a;
+  }
+  .errata-box a { color: #fbbf24; cursor: pointer; text-decoration: underline; margin-left: 6px; }
+  .doc-row {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; background: var(--card2);
+  }
+  .doc-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  pre.md {
+    background: #0b1220; border: 1px solid var(--border); border-radius: 9px;
+    padding: 13px; overflow: auto; max-height: 460px; font-size: 12.5px; white-space: pre-wrap;
+  }
+  .toc-tree { max-height: 360px; overflow: auto; font-size: 13px; }
+  .toc-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 4px 8px; border-radius: 6px; cursor: pointer;
+  }
+  .toc-row:hover { background: #334155; }
+  .reg-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  .reg-table th, .reg-table td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
+  .reg-table th { background: #0b1220; color: var(--accent); }
+  .log { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); max-height: 150px; overflow: auto; margin-top: 8px; }
+  .roi-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .roi-toolbar input { width: 160px; padding: 5px 8px; font-size: 12px; }
+  .page-img { max-width: 100%; border-radius: 8px; border: 1px solid var(--border); margin-top: 6px; background: #fff; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .mcp-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: #0b1220; padding: 9px; border-radius: 8px; border: 1px solid var(--border); word-break: break-all; }
 </style>
 </head>
 <body>
 <header>
-  <div>
-    <h1>HW-Docs · 全自动硬件资料库</h1>
-    <div class="sub">自动归类 + 三层索引（L1 总表 / L2 器件速查卡 / L3 页级 FTS5）· MCP 端点 <span id="mcpUrl" class="mono"></span></div>
-  </div>
-  <div class="row">
-    <span id="statBadge" class="badge">0 器件 · 0 文档</span>
-    <button class="sec" onclick="triggerIngest()">全库增量刷新</button>
+  <h1>🔌 HW-Docs 硬件文档库 <span class="pill" id="verPill">v2.0</span></h1>
+  <div class="header-right">
+    <span class="pill" id="capPill">检测能力中…</span>
+    <span id="stats" class="muted">加载中…</span>
+    <input type="password" id="tokenInput" class="token-input" placeholder="Bearer Token (可选)" title="如后端配置了 MCP_AUTH_TOKEN + PROTECT_REST_MUTATIONS=1，请在此填入" />
   </div>
 </header>
 
-<main>
-  <section class="card">
-    <h2>页级全文检索（芯片型号 / 引脚 / 寄存器 / I2C 地址 / 原理图关键词）</h2>
-    <div class="row">
-      <input type="text" id="qInput" placeholder="例如：Strapping Pin / GPIO0 / INA226 / 0x40 / Power Supply" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')doSearch()">
-      <select id="catFilter" onchange="loadCatalog()">
-        <option value="">全部分类</option>
-        <option value="01-mcu-soc">01-mcu-soc (MCU/SoC)</option>
-        <option value="02-boards">02-boards (开发板/原理图)</option>
-        <option value="03-sensors-ic">03-sensors-ic (传感器/IC)</option>
-        <option value="04-protocols-std">04-protocols-std (协议规范)</option>
-        <option value="05-eda-assets">05-eda-assets (EDA/BOM)</option>
-        <option value="06-misc">06-misc (其他)</option>
-      </select>
-      <button onclick="doSearch()">搜索</button>
+<div class="wrap">
+  <aside>
+    <div class="card">
+      <h2>📤 拖入上传文档 <button class="btn sec sm" id="rescanBtn">重新扫描</button></h2>
+      <div class="dropzone" id="dropzone">
+        <strong>点击或拖拽文件到此</strong>
+        <p>支持 PDF / Markdown / TXT / CSV / 图片 / <b>.svd</b> / <b>.kicad_sch</b> / <b>.kicad_sym</b> / ZIP</p>
+        <p>自动识别芯片型号、建目录树、解析寄存器与网表</p>
+        <input type="file" id="fileInput" multiple style="display:none" />
+      </div>
+      <div class="log" id="uploadLog"></div>
     </div>
-    <div id="searchResults" style="margin-top:12px"></div>
-  </section>
 
-  <div class="layout">
-    <section class="card">
-      <h2>上传资料（自动归类入库）</h2>
-      <div class="row" style="margin-bottom:8px">
-        <select id="hintCat" style="flex:1">
-          <option value="">分类：自动识别</option>
-          <option value="01-mcu-soc">01-mcu-soc</option>
-          <option value="02-boards">02-boards</option>
-          <option value="03-sensors-ic">03-sensors-ic</option>
-          <option value="04-protocols-std">04-protocols-std</option>
-          <option value="05-eda-assets">05-eda-assets</option>
-          <option value="06-misc">06-misc</option>
+    <div class="card">
+      <h2>📚 器件目录 (L1)</h2>
+      <input type="text" id="filterDev" placeholder="过滤器件名 / 类别…" style="margin-bottom:8px" />
+      <div id="catalogList" class="muted">加载中…</div>
+    </div>
+
+    <div class="card">
+      <h2>🤖 MCP 接入地址</h2>
+      <div class="mcp-box" id="mcpUrl"></div>
+      <p class="muted" style="margin:6px 0 0">Streamable HTTP (<code>/mcp</code>) · 支持工具：<code>hw_catalog</code> / <code>hw_get_card</code> / <code>hw_get_toc</code> / <code>hw_search</code> / <code>hw_read_pages</code> / <code>hw_render_region</code> / <code>hw_lookup_register</code></p>
+    </div>
+  </aside>
+
+  <main>
+    <div class="card">
+      <h2>🔎 全文混合检索 (双路 FTS5 + 同义词 + 勘误联动)</h2>
+      <div class="search-bar">
+        <input type="text" id="searchInput" placeholder="输入关键词，如：ESP32-S3 GPIO0 strapping / 深度睡眠功耗 / SPI1 / ADC…" />
+        <select id="docTypeSelect" title="按文档类型过滤">
+          <option value="">全部文档类型</option>
+          <option value="datasheet">Datasheet</option>
+          <option value="trm">TRM / 参考手册</option>
+          <option value="errata">Errata / 勘误表</option>
+          <option value="schematic">Schematic / 原理图</option>
+          <option value="pinout">Pinout / 引脚图</option>
+          <option value="svd">CMSIS-SVD 寄存器</option>
+          <option value="appnote">AppNote / 应用笔记</option>
+          <option value="guide">Guide / 指南</option>
         </select>
-        <input type="text" id="hintDev" placeholder="可选器件名 slug" style="flex:1">
+        <button class="btn" id="searchBtn">检索</button>
       </div>
-      <div id="dropzone" class="dropzone" onclick="document.getElementById('fileInput').click()">
-        <div>拖拽或点击选择 PDF / MD / TXT / CSV / 图片 / ZIP</div>
-        <div class="muted" style="margin-top:4px">支持多文件与 SHA256 自动去重，或直接放入共享目录 99-inbox/</div>
-        <input type="file" id="fileInput" multiple style="display:none" onchange="uploadFiles(this.files)">
-      </div>
-      <div id="uploadOut" class="muted" style="margin-top:8px"></div>
-
-      <h2 style="margin-top:18px">器件目录</h2>
-      <div id="deviceList" class="muted">加载中...</div>
-    </section>
-
-    <section class="card">
-      <h2>
-        <span id="cardTitle">器件速查卡（L2 README.md）</span>
-        <span id="cardMeta" class="muted"></span>
-      </h2>
-      <div id="cardDocs" class="row" style="margin-bottom:8px"></div>
-      <pre id="cardBody">请从左侧选择器件，或在上方搜索关键词。</pre>
-    </section>
-  </div>
-</main>
-
-<div id="imgModal" class="modal" onclick="if(event.target===this)this.classList.remove('open')">
-  <div class="modal-inner">
-    <div class="row" style="justify-content:space-between;margin-bottom:10px">
-      <strong id="modalTitle">页面预览</strong>
-      <button class="sec sm" onclick="document.getElementById('imgModal').classList.remove('open')">关闭</button>
+      <div id="searchResults" style="margin-top:12px"></div>
     </div>
-    <img id="modalImg" src="" alt="page preview">
-  </div>
+
+    <div class="card" id="detailCard">
+      <h2 id="detailTitle">📄 器件速查卡 (L2)</h2>
+      <div id="detailBody" class="muted">在左侧选择一个器件，或上方输入关键词开始检索。</div>
+    </div>
+
+    <div class="card" id="tocCard" style="display:none">
+      <h2 id="tocTitle">📑 文档层级目录 (TOC) <button class="btn sec sm" onclick="document.getElementById('tocCard').style.display='none'">关闭</button></h2>
+      <div id="tocBody" class="toc-tree"></div>
+    </div>
+
+    <div class="card" id="regCard" style="display:none">
+      <h2 id="regTitle">🧮 CMSIS-SVD 寄存器速查</h2>
+      <div class="search-bar" style="margin-bottom:8px">
+        <input type="text" id="regQueryInput" placeholder="输入外设/寄存器/位域关键字，如 GPIO / CR1 / ENABLE…" />
+        <button class="btn sm" id="regSearchBtn">查询寄存器</button>
+      </div>
+      <div id="regBody" class="muted"></div>
+    </div>
+
+    <div class="card" id="viewerCard" style="display:none">
+      <h2 id="viewerTitle">📖 页面阅读器 &amp; 高清 ROI 裁剪</h2>
+      <div id="viewerToolbar" class="roi-toolbar" style="display:none"></div>
+      <div id="viewerBody"></div>
+    </div>
+  </main>
 </div>
 
-<div id="toast"></div>
-
 <script>
-document.getElementById('mcpUrl').textContent = location.origin + '/mcp';
+const $ = s => document.querySelector(s);
 let catalogData = null;
+let currentDevice = null;
+let currentView = { docId: null, page: 1, isImage: false };
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tokenInput = $('#tokenInput');
+tokenInput.value = localStorage.getItem('hw_docs_token') || '';
+tokenInput.addEventListener('change', () => localStorage.setItem('hw_docs_token', tokenInput.value.trim()));
+
+function authHeaders(extra = {}) {
+  const tok = tokenInput.value.trim();
+  return tok ? Object.assign({ 'Authorization': 'Bearer ' + tok }, extra) : extra;
 }
 
-function toast(msg, err) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.style.background = err ? '#ef4444' : '#22c55e';
-  t.style.color = err ? '#fff' : '#052e16';
-  t.style.display = 'block';
-  clearTimeout(t._t);
-  t._t = setTimeout(() => t.style.display = 'none', 2600);
+$('#mcpUrl').textContent = location.origin + '/mcp';
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+async function loadHealth() {
+  try {
+    const r = await fetch('/health');
+    const h = await r.json();
+    const caps = h.capabilities || {};
+    const pill = $('#capPill');
+    const syncTxt = h.sync_status === 'syncing' ? ' · 后台同步中' : '';
+    pill.textContent = `${caps.fts_tokenizer || 'fts5'} · SVD:${caps.svd_parser || 'xml'} · KiCad:${caps.kicad_parser || 'sexpr'}${syncTxt}`;
+    pill.className = 'pill ' + (h.sync_status === 'syncing' ? 'warn' : 'ok');
+    if (h.sync_status === 'syncing') setTimeout(loadHealth, 3000);
+  } catch (e) {}
 }
 
 async function loadCatalog() {
-  const cat = document.getElementById('catFilter').value;
-  const r = await fetch('/api/catalog' + (cat ? '?category=' + encodeURIComponent(cat) : ''));
+  const r = await fetch('/api/catalog');
   catalogData = await r.json();
-  document.getElementById('statBadge').textContent = `${catalogData.total_devices || 0} 器件 · ${catalogData.total_docs || 0} 文档`;
-  const box = document.getElementById('deviceList');
-  const devs = catalogData.devices || [];
-  if (!devs.length) {
-    box.innerHTML = '<div class="muted">当前资料库为空，拖入 PDF 或放入 99-inbox/ 即可自动归类。</div>';
-    return;
-  }
-  box.innerHTML = devs.map(d => `
-    <div class="dev-item" onclick="loadCard('${esc(d.device)}', this)">
-      <div class="row" style="justify-content:space-between">
-        <strong class="mono">${esc(d.device)}</strong>
-        <span class="badge">${d.doc_count}</span>
-      </div>
-      <div class="muted">${esc(d.category)}</div>
-    </div>`).join('');
+  $('#stats').textContent = `${catalogData.total_devices || 0} 器件 · ${catalogData.total_docs || 0} 文档`;
+  renderCatalog();
 }
 
-async function loadCard(device, el) {
-  document.querySelectorAll('.dev-item').forEach(x => x.classList.remove('active'));
-  if (el) el.classList.add('active');
+function renderCatalog() {
+  if (!catalogData) return;
+  const kw = ($('#filterDev').value || '').trim().toLowerCase();
+  const byCat = {};
+  for (const d of (catalogData.devices || [])) {
+    if (kw && !d.device.toLowerCase().includes(kw) && !d.category.toLowerCase().includes(kw)) continue;
+    (byCat[d.category] = byCat[d.category] || []).push(d);
+  }
+  const cats = Object.keys(byCat).sort();
+  if (!cats.length) {
+    $('#catalogList').innerHTML = '<div class="muted">暂无匹配的器件文档，拖入文件即可自动入库。</div>';
+    return;
+  }
+  let html = '';
+  for (const c of cats) {
+    html += `<div class="cat-group"><div class="cat-title">${esc(c)}</div>`;
+    for (const d of byCat[c]) {
+      const act = currentDevice === d.device ? ' active' : '';
+      html += `<div class="dev-item${act}" data-dev="${esc(d.device)}">
+        <span>${esc(d.device)}</span>
+        <span class="badge">${d.doc_count}</span>
+      </div>`;
+    }
+    html += '</div>';
+  }
+  $('#catalogList').innerHTML = html;
+  document.querySelectorAll('.dev-item').forEach(el => {
+    el.onclick = () => loadCard(el.dataset.dev);
+  });
+}
+
+async function loadCard(device) {
+  currentDevice = device;
+  renderCatalog();
+  $('#tocCard').style.display = 'none';
+  $('#detailTitle').innerHTML = `<span>📄 器件速查卡 · ${esc(device)}</span>`;
+  $('#detailBody').innerHTML = '<span class="muted">加载中…</span>';
   const r = await fetch('/api/card/' + encodeURIComponent(device));
-  if (!r.ok) { toast('读取速查卡失败', true); return; }
-  const d = await r.json();
-  document.getElementById('cardTitle').textContent = `速查卡：${d.device}`;
-  document.getElementById('cardMeta').textContent = `${d.category} · ${d.docs.length} 份文档`;
-  document.getElementById('cardDocs').innerHTML = (d.docs || []).map(doc => `
-    <button class="sec sm" onclick="readPages('${esc(doc.doc_id)}', 1, Math.min(3, ${doc.total_pages}))">
-      读正文 ${esc(doc.filename)} (${doc.total_pages}p)
-    </button>
-    ${doc.filename.toLowerCase().endsWith('.pdf') ? `<button class="sec sm" onclick="previewPage('${esc(doc.doc_id)}', 1, '${esc(doc.filename)}')">首页 PNG</button>` : ''}
-  `).join('');
-  document.getElementById('cardBody').textContent = d.readme_md || '(无内容)';
+  if (!r.ok) {
+    $('#detailBody').innerHTML = '<span class="muted">未找到该器件。</span>';
+    return;
+  }
+  const data = await r.json();
+  let docsHtml = '';
+  let hasSvd = false;
+  for (const doc of (data.docs || [])) {
+    if (doc.ext === '.svd' || doc.doc_type === 'svd') hasSvd = true;
+    const canImg = ['.pdf', '.png', '.jpg', '.jpeg', '.webp'].includes(doc.ext);
+    docsHtml += `<div class="doc-row">
+      <div>
+        <strong>${esc(doc.filename)}</strong>
+        <span class="badge info">${esc(doc.doc_type)}</span>
+        ${doc.version ? `<span class="badge">${esc(doc.version)}</span>` : ''}
+        <span class="muted">${doc.total_pages} 页</span>
+      </div>
+      <div class="doc-actions">
+        <button class="btn sec sm" onclick="viewToc('${esc(doc.doc_id)}', '${esc(doc.filename)}')">目录 TOC</button>
+        <button class="btn sec sm" onclick="viewPages('${esc(doc.doc_id)}', 1, 3)">读文本</button>
+        ${canImg ? `<button class="btn sm" onclick="viewRegion('${esc(doc.doc_id)}', 1, 150, '')">原图 / ROI</button>` : ''}
+      </div>
+    </div>`;
+  }
+  $('#detailBody').innerHTML = docsHtml + `<pre class="md">${esc(data.readme_md || '')}</pre>`;
+  if (hasSvd) {
+    $('#regCard').style.display = 'block';
+    $('#regTitle').textContent = `🧮 CMSIS-SVD 寄存器速查 · ${device}`;
+    searchRegisters(device, '');
+  } else {
+    $('#regCard').style.display = 'none';
+  }
+}
+
+async function searchRegisters(device, query) {
+  const dev = device || currentDevice;
+  if (!dev) return;
+  $('#regBody').innerHTML = '<span class="muted">查询中…</span>';
+  const url = `/api/registers?device=${encodeURIComponent(dev)}&query=${encodeURIComponent(query || '')}&limit=30`;
+  const r = await fetch(url);
+  const data = await r.json();
+  const regs = data.registers || [];
+  if (!regs.length) {
+    $('#regBody').innerHTML = '<span class="muted">未找到匹配的寄存器。</span>';
+    return;
+  }
+  let html = `<table class="reg-table"><thead><tr><th>外设</th><th>寄存器</th><th>绝对地址</th><th>偏移</th><th>读写 / 复位</th><th>位域与说明</th></tr></thead><tbody>`;
+  for (const reg of regs) {
+    const flds = (reg.fields || []).slice(0, 12).map(f => `<code>${esc(f.name)}${esc(f.bits)}</code>`).join(' ');
+    html += `<tr>
+      <td><b>${esc(reg.peripheral)}</b><div class="muted">${esc(reg.base_address)}</div></td>
+      <td><code>${esc(reg.reg_name)}</code></td>
+      <td><code>${esc(reg.abs_address)}</code></td>
+      <td><code>${esc(reg.address_offset)}</code></td>
+      <td>${esc(reg.access || '-')}<div class="muted">${esc(reg.reset_value)}</div></td>
+      <td>${esc(reg.description || '')}${flds ? `<div style="margin-top:3px">${flds}</div>` : ''}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  $('#regBody').innerHTML = html;
+}
+
+$('#regSearchBtn').onclick = () => searchRegisters(currentDevice, $('#regQueryInput').value.trim());
+$('#regQueryInput').onkeydown = e => { if (e.key === 'Enter') searchRegisters(currentDevice, $('#regQueryInput').value.trim()); };
+
+async function viewToc(docId, filename) {
+  $('#tocCard').style.display = 'block';
+  $('#tocTitle').innerHTML = `<span>📑 目录树 · ${esc(filename)}</span><button class="btn sec sm" onclick="document.getElementById('tocCard').style.display='none'">关闭</button>`;
+  $('#tocBody').innerHTML = '<span class="muted">加载目录中…</span>';
+  const r = await fetch(`/api/doc/${encodeURIComponent(docId)}/toc`);
+  if (!r.ok) { $('#tocBody').innerHTML = '<span class="muted">加载目录失败</span>'; return; }
+  const data = await r.json();
+  const nodes = data.nodes || [];
+  if (!nodes.length) {
+    $('#tocBody').innerHTML = '<span class="muted">该文档未包含结构化书签/章节目录。</span>';
+    return;
+  }
+  let html = '';
+  for (const n of nodes) {
+    const pad = Math.max(0, (n.level - 1) * 14);
+    html += `<div class="toc-row" style="padding-left:${8 + pad}px" onclick="viewPages('${esc(docId)}', ${n.start_page}, ${Math.min(n.end_page, n.start_page + 2)})">
+      <span>${esc(n.title)} ${n.has_tables ? '<span class="badge info">表</span>' : ''}</span>
+      <span class="muted">p.${n.start_page}${n.end_page > n.start_page ? '-' + n.end_page : ''}</span>
+    </div>`;
+  }
+  $('#tocBody').innerHTML = html;
+  $('#tocCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 async function doSearch() {
-  const q = document.getElementById('qInput').value.trim();
+  const q = $('#searchInput').value.trim();
+  const dt = $('#docTypeSelect').value;
   if (!q) return;
-  const cat = document.getElementById('catFilter').value;
-  let url = `/api/search?q=${encodeURIComponent(q)}&limit=15`;
-  if (cat) url += `&category=${encodeURIComponent(cat)}`;
+  $('#searchResults').innerHTML = '<div class="muted">检索中…</div>';
+  let url = `/api/search?q=${encodeURIComponent(q)}&limit=20`;
+  if (dt) url += `&doc_type=${encodeURIComponent(dt)}`;
   const r = await fetch(url);
-  const d = await r.json();
-  const hits = d.results || [];
-  const box = document.getElementById('searchResults');
+  const data = await r.json();
+  const hits = data.results || [];
   if (!hits.length) {
-    box.innerHTML = '<div class="muted">未检索到匹配页码。</div>';
+    $('#searchResults').innerHTML = '<div class="muted">未命中任何页面。</div>';
     return;
   }
-  box.innerHTML = hits.map(h => `
-    <div class="hit">
-      <div class="row" style="justify-content:space-between">
+  let html = '';
+  for (const h of hits) {
+    const canImg = Boolean(h.page_image_url);
+    let errHtml = '';
+    if (h.errata_warnings && h.errata_warnings.length) {
+      const items = h.errata_warnings.map(ew =>
+        `<div>• <b>${esc(ew.filename)}</b> p.${ew.page}: ${esc(ew.snippet || '')} <a onclick="viewPages('${esc(ew.doc_id)}', ${ew.page}, ${ew.page})">查看勘误</a></div>`
+      ).join('');
+      errHtml = `<div class="errata-box">⚠️ <strong>同器件 Silicon Errata 勘误预警：</strong>${items}</div>`;
+    }
+    html += `<div class="hit">
+      <div class="hit-head">
         <div>
-          <span class="badge ok">${esc(h.device)}</span>
-          <span class="mono">${esc(h.filename)}</span>
-          <span class="badge">第 ${h.page} / ${h.total_pages} 页</span>
-          <span class="muted">${esc(h.category)}</span>
+          <strong>${esc(h.device)}</strong> / ${esc(h.filename)}
+          <span class="badge info">${esc(h.doc_type)}</span>
+          <span class="badge">p.${h.page}/${h.total_pages}</span>
+          ${h.section ? `<span class="badge ok">${esc(h.section)}</span>` : ''}
         </div>
-        <div class="row">
-          <button class="sec sm" onclick="readPages('${esc(h.doc_id)}', ${h.page}, ${h.page})">读取该页正文</button>
-          ${h.page_image_url ? `<button class="sm" onclick="previewPage('${esc(h.doc_id)}', ${h.page}, '${esc(h.filename)}')">预览该页 PNG</button>` : ''}
+        <div class="doc-actions">
+          <button class="btn sec sm" onclick="viewPages('${esc(h.doc_id)}', ${h.page}, ${h.page})">看文本</button>
+          <button class="btn sec sm" onclick="viewToc('${esc(h.doc_id)}', '${esc(h.filename)}')">目录</button>
+          ${canImg ? `<button class="btn sm" onclick="viewRegion('${esc(h.doc_id)}', ${h.page}, 150, '')">原图</button>
+                      <button class="btn warn sm" onclick="viewRegion('${esc(h.doc_id)}', ${h.page}, 350, '', '${esc(q)}')">高清 ROI</button>` : ''}
         </div>
       </div>
-      <div class="muted" style="margin-top:6px;color:#cbd5e1">${esc(h.snippet)}</div>
-    </div>`).join('');
+      <div class="hit-snip">${esc(h.snippet || '')}</div>
+      ${errHtml}
+    </div>`;
+  }
+  $('#searchResults').innerHTML = html;
 }
 
-async function readPages(docId, start, end) {
+async function viewPages(docId, start, end) {
+  $('#viewerCard').style.display = 'block';
+  $('#viewerToolbar').style.display = 'none';
+  $('#viewerTitle').textContent = `📖 文本阅读 · ${docId} (p.${start}-${end})`;
+  $('#viewerBody').innerHTML = '<span class="muted">加载中…</span>';
   const r = await fetch(`/api/doc/${encodeURIComponent(docId)}/pages?start=${start}&end=${end}`);
-  if (!r.ok) { toast('读取页面失败', true); return; }
-  const d = await r.json();
-  document.getElementById('cardTitle').textContent = `${d.filename}（第 ${d.start_page}–${d.end_page} / ${d.total_pages} 页）`;
-  document.getElementById('cardMeta').textContent = `doc_id: ${d.doc_id}`;
-  document.getElementById('cardBody').textContent = (d.pages || []).map(p => `===== Page ${p.page} =====\n${p.content}`).join('\n\n');
+  const data = await r.json();
+  let html = '';
+  for (const p of (data.pages || [])) {
+    html += `<div style="margin-bottom:12px">
+      <div class="hit-head">
+        <div><strong>第 ${p.page} 页</strong> ${p.section ? `<span class="badge ok">${esc(p.section)}</span>` : ''}</div>
+        ${p.page_image_url ? `<button class="btn sm" onclick="viewRegion('${esc(docId)}', ${p.page}, 150, '')">查看本页原图 / ROI</button>` : ''}
+      </div>
+      <pre class="md">${esc(p.text || '')}</pre>
+    </div>`;
+  }
+  $('#viewerBody').innerHTML = html || '<span class="muted">无内容</span>';
+  $('#viewerCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-function previewPage(docId, page, fname) {
-  document.getElementById('modalTitle').textContent = `${fname} — 第 ${page} 页`;
-  document.getElementById('modalImg').src = `/api/doc/${encodeURIComponent(docId)}/page/${page}.png?t=${Date.now()}`;
-  document.getElementById('imgModal').classList.add('open');
+function viewRegion(docId, page, dpi = 150, quadrant = '', focusQuery = '') {
+  currentView = { docId, page, isImage: true };
+  $('#viewerCard').style.display = 'block';
+  const tb = $('#viewerToolbar');
+  tb.style.display = 'flex';
+  tb.innerHTML = `
+    <label class="muted">页码:</label>
+    <input type="text" id="roiPage" value="${page}" style="width:62px" />
+    <select id="roiDpi">
+      <option value="150" ${dpi==150?'selected':''}>150 DPI (全页预览)</option>
+      <option value="300" ${dpi==300?'selected':''}>300 DPI (高清)</option>
+      <option value="400" ${dpi==400?'selected':''}>400 DPI (原理图微距)</option>
+    </select>
+    <select id="roiQuad">
+      <option value="" ${quadrant==''?'selected':''}>全页</option>
+      <option value="TL" ${quadrant=='TL'?'selected':''}>左上 (TL)</option>
+      <option value="TR" ${quadrant=='TR'?'selected':''}>右上 (TR)</option>
+      <option value="BL" ${quadrant=='BL'?'selected':''}>左下 (BL)</option>
+      <option value="BR" ${quadrant=='BR'?'selected':''}>右下 (BR)</option>
+      <option value="CENTER" ${quadrant=='CENTER'?'selected':''}>居中 (CENTER)</option>
+    </select>
+    <input type="text" id="roiFocus" value="${esc(focusQuery)}" placeholder="自动聚焦关键词 (focus_query)" />
+    <button class="btn sm" onclick="refreshRegion()">渲染</button>
+    <button class="btn sec sm" onclick="viewPages('${esc(docId)}', parseInt($('#roiPage').value)||1, parseInt($('#roiPage').value)||1)">切回文本</button>
+  `;
+  refreshRegion();
+  $('#viewerCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function refreshRegion() {
+  const { docId } = currentView;
+  const pg = Math.max(1, parseInt($('#roiPage').value) || 1);
+  const dpi = parseInt($('#roiDpi').value) || 150;
+  const quad = $('#roiQuad').value;
+  const focus = ($('#roiFocus').value || '').trim();
+  const qs = new URLSearchParams({ dpi: String(dpi) });
+  if (quad) qs.set('quadrant', quad);
+  if (focus) { qs.set('focus_query', focus); qs.set('highlight_query', focus); }
+  const imgUrl = `/api/doc/${encodeURIComponent(docId)}/page/${pg}/region.png?${qs.toString()}`;
+  $('#viewerTitle').textContent = `🖼️ 页面渲染 · ${docId} p.${pg} (${dpi} DPI${quad ? ' · ' + quad : ''}${focus ? ' · 聚焦:' + focus : ''})`;
+  $('#viewerBody').innerHTML = `<img class="page-img" src="${imgUrl}" alt="page render" />`;
 }
 
 async function uploadFiles(fileList) {
   if (!fileList || !fileList.length) return;
   const fd = new FormData();
   for (const f of fileList) fd.append('files', f);
-  const hc = document.getElementById('hintCat').value;
-  const hd = document.getElementById('hintDev').value.trim();
-  if (hc) fd.append('hint_category', hc);
-  if (hd) fd.append('hint_device', hd);
-  const out = document.getElementById('uploadOut');
-  out.textContent = '上传并归类索引中...';
+  $('#uploadLog').textContent = `正在上传并解析 ${fileList.length} 个文件…`;
   try {
-    const r = await fetch('/api/upload', {method:'POST', body:fd});
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.detail || '上传失败');
-    const summary = (d.results || []).map(x =>
-      x.duplicate ? `跳过重复: ${x.orig_filename} -> ${x.device}` : `已入库: ${x.category}/${x.device}/${x.filename}`
-    ).join(' | ');
-    out.textContent = summary || '完成';
-    toast('上传归类完成');
-    loadCatalog();
+    const r = await fetch('/api/upload', { method: 'POST', headers: authHeaders(), body: fd });
+    const data = await r.json();
+    if (!r.ok) {
+      $('#uploadLog').textContent = `❌ 上传失败 (${r.status}): ${data.error || data.detail || 'Unauthorized'}`;
+      return;
+    }
+    const lines = (data.results || []).map(x =>
+      x.status === 'ingested' ? `✅ ${x.orig_filename} → ${x.category}/${x.device}/${x.filename}`
+      : x.status === 'duplicate' ? `♻️ ${x.orig_filename} (已存在: ${x.device})`
+      : `⚠️ ${x.orig_filename || 'file'}: ${x.status || x.error}`
+    );
+    $('#uploadLog').textContent = lines.join('\n') || '完成';
+    await loadCatalog();
   } catch (e) {
-    out.textContent = e.message;
-    toast(e.message, true);
+    $('#uploadLog').textContent = '❌ 上传异常: ' + e;
   }
 }
 
-async function triggerIngest() {
-  toast('开始全库增量扫描...');
-  const r = await fetch('/api/ingest', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({rescan_all:true})});
-  if (r.ok) {
-    toast('全库索引刷新完成');
-    loadCatalog();
-  } else {
-    toast('刷新失败', true);
+const dz = $('#dropzone'), fi = $('#fileInput');
+dz.onclick = () => fi.click();
+fi.onchange = () => { uploadFiles(fi.files); fi.value = ''; };
+dz.ondragover = e => { e.preventDefault(); dz.classList.add('drag'); };
+dz.ondragleave = () => dz.classList.remove('drag');
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove('drag'); uploadFiles(e.dataTransfer.files); };
+
+$('#rescanBtn').onclick = async () => {
+  $('#uploadLog').textContent = '正在扫描 99-inbox 与文档库…';
+  const r = await fetch('/api/ingest', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ rescan_all: true }),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    $('#uploadLog').textContent = `❌ 扫描失败 (${r.status}): ${d.error || d.detail || 'Unauthorized'}`;
+    return;
   }
-}
+  $('#uploadLog').textContent = `✅ 扫描完成：inbox 新增 ${d.inbox_ingested || 0}，库内同步 ${d.library_synced || 0}`;
+  await loadCatalog();
+};
 
-const dz = document.getElementById('dropzone');
-dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
-dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
-dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
+$('#searchBtn').onclick = doSearch;
+$('#searchInput').onkeydown = e => { if (e.key === 'Enter') doSearch(); };
+$('#filterDev').oninput = renderCatalog;
 
+loadHealth();
 loadCatalog();
 </script>
 </body>
