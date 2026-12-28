@@ -1,0 +1,22 @@
+{
+  "_comment_stdio": "Option A: Universal stdio MCP bridge (works with Antigravity, Cursor, Claude Code, Claude Desktop, Windsurf, DSH, etc.). Requires Node.js >= 18.",
+  "mcpServers": {
+    "hw-docs": {
+      "command": "node",
+      "args": [
+        "/path/to/hw-docs-mcp/clients/mcp/hw-docs-mcp.mjs"
+      ],
+      "env": {
+        "HW_DOCS_URL": "http://YOUR_NAS_IP:8091",
+        "HW_DOCS_URLS": "http://YOUR_NAS_PRIMARY_IP:8091,http://YOUR_NAS_FALLBACK_IP:8091"
+      }
+    }
+  },
+  "_comment_http": "Option B: Direct Streamable HTTP MCP (for clients that natively support remote HTTP MCP endpoints).",
+  "mcpServersHttpExample": {
+    "hw-docs": {
+      "type": "http",
+      "url": "http://YOUR_NAS_IP:8091/mcp"
+    }
+  }
+}

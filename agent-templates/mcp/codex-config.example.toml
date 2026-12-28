@@ -1,0 +1,15 @@
+# Example MCP server entry for OpenAI Codex CLI (~/.codex/config.toml)
+
+# Option A: Universal stdio bridge with multi-endpoint failover
+[mcp_servers.hw-docs]
+command = "node"
+args = ["/path/to/hw-docs-mcp/clients/mcp/hw-docs-mcp.mjs"]
+
+[mcp_servers.hw-docs.env]
+HW_DOCS_URL = "http://YOUR_NAS_IP:8091"
+# Optional comma-separated failover endpoints (e.g. wired 10GbE + Wi-Fi/mDNS):
+# HW_DOCS_URLS = "http://YOUR_NAS_PRIMARY_IP:8091,http://YOUR_NAS_FALLBACK_IP:8091"
+
+# Option B: Direct Streamable HTTP endpoint (if supported by your client)
+# [mcp_servers.hw-docs]
+# url = "http://YOUR_NAS_IP:8091/mcp"

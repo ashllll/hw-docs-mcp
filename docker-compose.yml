@@ -1,0 +1,42 @@
+services:
+  hw-docs:
+    build:
+      context: .
+      args:
+        PYPI_INDEX_URL: ${PYPI_INDEX_URL:-https://pypi.org/simple}
+    image: hw-docs-mcp:local
+    container_name: hw-docs-mcp
+    restart: unless-stopped
+    # Standard port mapping (works on Linux, macOS, and Windows Docker Desktop).
+    # Tip for Linux / NAS hosts with 10GbE NICs (e.g., Aquantia AQC113C):
+    # If you experience slow transfers or TCP stalls over Docker bridge due to GRO/LRO,
+    # comment out `ports:` below and uncomment `network_mode: host` instead.
+    ports:
+      - "${HW_DOCS_PORT:-8091}:${PORT:-8091}"
+    # network_mode: host
+    environment:
+      TZ: ${TZ:-UTC}
+      PORT: ${PORT:-8091}
+      DOCS_DIR: /docs
+      DATA_DIR: /data
+      SCAN_INTERVAL_SECONDS: ${SCAN_INTERVAL_SECONDS:-20}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      LLM_API_BASE: ${LLM_API_BASE:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      SERVERCHAN_KEY: ${SERVERCHAN_KEY:-}
+    volumes:
+      - ${DOCS_DIR:-./hardware-docs}:/docs
+      - ${DATA_DIR:-./data}:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8091\")}/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

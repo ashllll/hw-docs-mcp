@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# hw-doc — CLI for hw-docs-mcp (macOS / Linux)
+# Configure server via -u/--url, HW_DOCS_URL, or comma-separated HW_DOCS_URLS.
+# Default fallback: http://127.0.0.1:8091
+
+BASE_URL="${HW_DOCS_URL:-}"
+URLS_CSV="${HW_DOCS_URLS:-}"
+
+usage() {
+  cat <<'EOF'
+hw-doc — Hardware Datasheet & Dev-Board Hub CLI (macOS / Linux)
+
+Usage:
+  hw-doc [-u|--url <http://host:8091>] <command> [args...]
+
+Commands:
+  search <query> [-d <device>] [-c <category>] [-n <limit>]
+      Page-level full-text search (SQLite FTS5); returns doc_id, exact page, and snippet.
+  catalog [category]
+      List all indexed devices and documents (L1 catalog).
+  card <device>
+      Display the L2 README.md quick-reference card for a device.
+  pages <doc_id> <start_page> [end_page]
+      Read exact page text from a document (default 1 page, max 8 pages per call).
+  push <file_or_dir...> [-c|--category <cat>] [-d|--device <slug>]
+      Batch-upload PDF/MD/TXT/CSV/image/ZIP files for auto-classification & dedup.
+  ingest [--all]
+      Trigger immediate 99-inbox/ scan (add --all to also rescan existing category dirs).
+  health
+      Check hw-docs server connectivity and stats.
+
+Environment:
+  HW_DOCS_URL   Single server URL (default: http://127.0.0.1:8091)
+  HW_DOCS_URLS  Comma-separated failover URLs (e.g. http://host1:8091,http://host2:8091)
+
+Examples:
+  export HW_DOCS_URL="http://127.0.0.1:8091"
+  hw-doc search "ESP32-S3 strapping"
+  hw-doc card esp32-s3-wroom-1
+  hw-doc pages <doc_id> 12 14
+  hw-doc push ~/Downloads/datasheets/
+  hw-doc -u http://your-nas-host:8091 health
+EOF
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# Parse optional global -u/--url flag before subcommand
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u|--url)
+      BASE_URL="${2:?Missing value for $1}"
+      shift 2
+      ;;
+    --url=*)
+      BASE_URL="${1#--url=}"
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+detect_url() {
+  if [[ -n "$BASE_URL" ]]; then
+    echo "${BASE_URL%/}"
+    return 0
+  fi
+
+  local candidates=()
+  if [[ -n "$URLS_CSV" ]]; then
+    IFS=',' read -r -a raw_urls <<< "$URLS_CSV"
+    for item in "${raw_urls[@]}"; do
+      item="${item#"${item%%[![:space:]]*}"}"
+      item="${item%"${item##*[![:space:]]}"}"
+      [[ -n "$item" ]] && candidates+=("${item%/}")
+    done
+  fi
+  if [[ ${#candidates[@]} -eq 0 ]]; then
+    candidates=("http://127.0.0.1:8091")
+  fi
+
+  for u in "${candidates[@]}"; do
+    if curl -fsS --connect-timeout 1 --max-time 2 "$u/health" >/dev/null 2>&1; then
+      echo "$u"
+      return 0
+    fi
+  done
+  die "Cannot reach hw-docs server (tried: ${candidates[*]}). Set HW_DOCS_URL or pass --url."
+}
+
+CMD="${1:-help}"
+shift || true
+
+case "$CMD" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  health)
+    U="$(detect_url)"
+    echo "Endpoint: $U"
+    curl -fsS "$U/health" | python3 -m json.tool
+    ;;
+  catalog)
+    U="$(detect_url)"
+    CAT="${1:-}"
+    if [[ -n "$CAT" ]]; then
+      curl -fsS --get --data-urlencode "category=$CAT" "$U/api/catalog" | python3 -m json.tool
+    else
+      curl -fsS "$U/api/catalog" | python3 -m json.tool
+    fi
+    ;;
+  card)
+    DEV="${1:?Please provide a device slug (e.g. esp32-s3-wroom-1)}"
+    U="$(detect_url)"
+    curl -fsS "$U/api/card/$DEV" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+md = d.get("readme_md") or d.get("markdown") if isinstance(d, dict) else None
+if md:
+    print(md)
+    if d.get("docs") and "## 文档清单" not in md:
+        print("\n--- Documents ---")
+        for doc in d["docs"]:
+            pages = doc.get("total_pages", doc.get("pages", "?"))
+            print("- {} | {} ({} pages)".format(doc.get("doc_id"), doc.get("filename"), pages))
+else:
+    print(json.dumps(d, ensure_ascii=False, indent=2))
+'
+    ;;
+  search)
+    Q="${1:?Please provide a search query}"
+    shift
+    DEV=""
+    CAT=""
+    LIMIT="10"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -d|--device) DEV="${2:?}"; shift 2 ;;
+        -c|--category) CAT="${2:?}"; shift 2 ;;
+        -n|--limit) LIMIT="${2:?}"; shift 2 ;;
+        *) die "Unknown option: $1" ;;
+      esac
+    done
+    U="$(detect_url)"
+    ARGS=(--get --data-urlencode "q=$Q" --data-urlencode "limit=$LIMIT")
+    [[ -n "$DEV" ]] && ARGS+=(--data-urlencode "device=$DEV")
+    [[ -n "$CAT" ]] && ARGS+=(--data-urlencode "category=$CAT")
+    curl -fsS "${ARGS[@]}" "$U/api/search" | python3 -m json.tool
+    ;;
+  pages)
+    DOC_ID="${1:?Please provide doc_id}"
+    START="${2:?Please provide start_page}"
+    END="${3:-$START}"
+    U="$(detect_url)"
+    curl -fsS "$U/api/doc/${DOC_ID}/pages?start=${START}&end=${END}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for p in d.get("pages", []):
+    print("===== Page {} =====".format(p.get("page")))
+    print(p.get("content") or p.get("text", ""))
+if "pages" not in d:
+    print(json.dumps(d, ensure_ascii=False, indent=2))
+'
+    ;;
+  ingest)
+    U="$(detect_url)"
+    RESCAN="false"
+    [[ "${1:-}" == "--all" ]] && RESCAN="true"
+    curl -fsS -X POST -H "Content-Type: application/json" -d "{\"rescan_all\": ${RESCAN}}" "$U/api/ingest" | python3 -m json.tool
+    ;;
+  push)
+    [[ $# -gt 0 ]] || die "Please provide at least one file or directory path"
+    U="$(detect_url)"
+    HINT_CAT=""
+    HINT_DEV=""
+    TARGETS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --category|-c) HINT_CAT="${2:?}"; shift 2 ;;
+        --device|-d) HINT_DEV="${2:?}"; shift 2 ;;
+        *) TARGETS+=("$1"); shift ;;
+      esac
+    done
+    python3 - "$U" "$HINT_CAT" "$HINT_DEV" "${TARGETS[@]}" <<'PY'
+import json, os, subprocess, sys
+
+base_url, hint_cat, hint_dev = sys.argv[1], sys.argv[2], sys.argv[3]
+targets = sys.argv[4:]
+ALLOWED = {".pdf", ".md", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".csv", ".zip"}
+
+files = []
+for t in targets:
+    t = os.path.expanduser(t)
+    if os.path.isfile(t):
+        files.append(t)
+    elif os.path.isdir(t):
+        for root, dirs, names in os.walk(t):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__", ".git")]
+            for n in sorted(names):
+                if n.startswith("."):
+                    continue
+                if os.path.splitext(n)[1].lower() in ALLOWED:
+                    files.append(os.path.join(root, n))
+    else:
+        print(f"Skipping missing path: {t}", file=sys.stderr)
+
+if not files:
+    print("No supported files found (pdf/md/txt/png/jpg/webp/csv/zip)", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Uploading {len(files)} file(s) to {base_url} ...")
+ok = dup = fail = 0
+for idx, f in enumerate(files, 1):
+    cmd = ["curl", "-fsS", "--connect-timeout", "5", "--max-time", "90", "-X", "POST", "-F", f"file=@{f}"]
+    if hint_cat:
+        cmd += ["-F", f"hint_category={hint_cat}"]
+    if hint_dev:
+        cmd += ["-F", f"hint_device={hint_dev}"]
+    cmd.append(f"{base_url}/api/upload")
+    try:
+        out = subprocess.check_output(cmd, text=True)
+        res = json.loads(out)
+        items = res.get("results", [res]) if isinstance(res, dict) else [res]
+        for it in items:
+            if it.get("duplicate"):
+                dup += 1
+                existing = it.get("rel_path") or it.get("path") or f"{it.get('category', '')}/{it.get('device', '')}/{it.get('filename', '')}"
+                print(f"[{idx}/{len(files)}] DUPLICATE: {os.path.basename(f)} -> {existing}")
+            elif it.get("status") == "skipped":
+                print(f"[{idx}/{len(files)}] SKIPPED: {os.path.basename(f)} ({it.get('reason', '')})")
+            else:
+                ok += 1
+                print(f"[{idx}/{len(files)}] INGESTED: {os.path.basename(f)} -> {it.get('category', '')}/{it.get('device', '')}/{it.get('filename', '')}")
+    except Exception as e:
+        fail += 1
+        print(f"[{idx}/{len(files)}] FAILED: {f} ({e})", file=sys.stderr)
+
+print(f"\nDone: ingested={ok}, duplicates={dup}, failed={fail}. Web UI: {base_url}/")
+PY
+    ;;
+  *)
+    die "Unknown command: $CMD (run 'hw-doc --help' for usage)"
+    ;;
+esac
