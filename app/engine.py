@@ -23,6 +23,7 @@ from datetime import datetime
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -79,6 +80,10 @@ SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "").strip()
 # Phase 2–4 Feature Toggles (safe offline defaults)
 RENDER_CACHE_MAX_MB = int(os.environ.get("RENDER_CACHE_MAX_MB", "256"))
 MAX_RENDER_SIDE_PX = int(os.environ.get("MAX_RENDER_SIDE_PX", "2400"))
+RENDER_MAX_CONCURRENCY = max(1, int(os.environ.get("RENDER_MAX_CONCURRENCY", "4")))
+RENDER_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("RENDER_TIMEOUT_SECONDS", "30")))
+_RENDER_SEMAPHORE = threading.BoundedSemaphore(RENDER_MAX_CONCURRENCY)
+logger = logging.getLogger("hw_docs.engine")
 ENABLE_OCR = os.environ.get("ENABLE_OCR", "1").strip().lower() not in {"0", "false", "no", "off"}
 ENABLE_PDFPLUMBER_TABLES = os.environ.get("ENABLE_PDFPLUMBER_TABLES", "0").strip().lower() in {"1", "true", "yes", "on"}
 USE_JIEBA_TOKENIZER = os.environ.get("USE_JIEBA_TOKENIZER", "1").strip().lower() not in {"0", "false", "no", "off"}
@@ -1756,7 +1761,7 @@ class HardwareDocsEngine:
     def _conn(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.db_path, timeout=30.0)
         con.row_factory = sqlite3.Row
-        con.execute("PRAGMA journal_mode=WAL;")
+        con.execute("PRAGMA busy_timeout=30000;")
         con.execute("PRAGMA synchronous=NORMAL;")
         con.execute("PRAGMA temp_store=MEMORY;")
 
@@ -1776,8 +1781,8 @@ class HardwareDocsEngine:
                 if sqlite_vec is not None:
                     sqlite_vec.load(con)
                     self._sqlite_vec_available = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Optional SQLite extension load failed: %s", exc)
             finally:
                 try:
                     con.enable_load_extension(False)
@@ -1794,6 +1799,7 @@ class HardwareDocsEngine:
         with self._lock:
             con = self._conn()
             try:
+                con.execute("PRAGMA journal_mode=WAL;")
                 con.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS documents (
@@ -2141,8 +2147,8 @@ class HardwareDocsEngine:
                                     if ocr_txt:
                                         final_txt = f"[OCR]\n{ocr_txt}"
                                         src_tag = "ocr"
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning("OCR extraction failed on %s p%d: %s", orig_filename, pg, exc)
 
                         # Optional pdfplumber Markdown table supplement on table-flagged pages
                         if plum_doc is not None and has_tbl and (pg - 1) < len(plum_doc.pages):
@@ -2162,8 +2168,8 @@ class HardwareDocsEngine:
                                         md_tbls.append("\n".join([hdr, sep] + bdy))
                                 if md_tbls:
                                     final_txt = final_txt + "\n\n[Structured Tables]\n" + "\n\n".join(md_tbls)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning("pdfplumber table extract failed on %s p%d: %s", orig_filename, pg, exc)
 
                         pages.append((pg, final_txt.strip()))
                         page_table_flags[pg] = has_tbl
@@ -2398,13 +2404,29 @@ class HardwareDocsEngine:
                 ext = os.path.splitext(base)[1].lower()
                 if ext not in SUPPORTED_EXTS:
                     continue
-                if (count + 1) > MAX_ZIP_FILES or (total_bytes + info.file_size) > MAX_ZIP_UNCOMPRESSED:
+                if (count + 1) > MAX_ZIP_FILES or total_bytes >= MAX_ZIP_UNCOMPRESSED:
                     break
                 count += 1
-                total_bytes += info.file_size
                 out_path = os.path.join(dest_dir, f"{count:03d}_{base}")
-                with zf.open(info, "r") as src, open(out_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                try:
+                    with zf.open(info, "r") as src, open(out_path, "wb") as dst:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_ZIP_UNCOMPRESSED:
+                                raise ValueError(
+                                    f"ZIP uncompressed payload exceeds limit ({MAX_ZIP_UNCOMPRESSED} bytes)"
+                                )
+                            dst.write(chunk)
+                except BaseException:
+                    if os.path.exists(out_path):
+                        try:
+                            os.remove(out_path)
+                        except OSError:
+                            pass
+                    raise
                 extracted.append((base, out_path))
         return extracted
 
@@ -2434,8 +2456,8 @@ class HardwareDocsEngine:
         if self._sqlite_vec_available:
             try:
                 con.execute("DELETE FROM pages_vec WHERE rowid IN (SELECT rowid FROM pages_vec WHERE doc_id = ?)", (doc_id,))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed deleting pages_vec for %s: %s", doc_id, exc)
 
         if not self._embedder.enabled or not pages_with_ctx:
             return
@@ -2459,8 +2481,8 @@ class HardwareDocsEngine:
                         "INSERT INTO pages_vec (doc_id, page, device, category, doc_type, embedding) VALUES (?, ?, ?, ?, ?, ?)",
                         (doc_id, pg, device, category, doc_type, blob),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed inserting pages_vec for %s p%d: %s", doc_id, pg, exc)
 
     def _purge_doc_records(self, con: sqlite3.Connection, doc_id: str) -> None:
         con.execute("DELETE FROM doc_toc WHERE doc_id = ?", (doc_id,))
@@ -4012,6 +4034,42 @@ class HardwareDocsEngine:
             except Exception:
                 pass
 
+        acquired = _RENDER_SEMAPHORE.acquire(timeout=RENDER_TIMEOUT_SECONDS)
+        if not acquired:
+            raise TimeoutError(f"PDF render concurrency busy (timeout={RENDER_TIMEOUT_SECONDS}s)")
+        try:
+            return self._render_pdf_region_locked(
+                doc_id=doc_id,
+                doc=doc,
+                full=full,
+                page=page,
+                dpi=dpi,
+                b_key=b_key,
+                q_key=q_key,
+                f_key=f_key,
+                h_key=h_key,
+                pad_ratio=pad_ratio,
+                cache_png_path=cache_png_path,
+                cache_meta_path=cache_meta_path,
+            )
+        finally:
+            _RENDER_SEMAPHORE.release()
+
+    def _render_pdf_region_locked(
+        self,
+        doc_id: str,
+        doc: Any,
+        full: str,
+        page: int,
+        dpi: int,
+        b_key: list[float] | None,
+        q_key: str,
+        f_key: str,
+        h_key: str,
+        pad_ratio: float,
+        cache_png_path: str,
+        cache_meta_path: str,
+    ) -> dict[str, Any] | None:
         with fitz.open(full) as pdf:
             p_obj = pdf[page - 1]
             pw, ph = float(p_obj.rect.width), float(p_obj.rect.height)
@@ -4095,14 +4153,21 @@ class HardwareDocsEngine:
             ),
         }
 
+        tmp_png = f"{cache_png_path}.tmp-{os.getpid()}-{threading.get_ident()}"
         try:
             os.makedirs(self.render_cache_dir, exist_ok=True)
-            with open(cache_png_path, "wb") as f_img:
+            with open(tmp_png, "wb") as f_img:
                 f_img.write(png_bytes)
+            os.replace(tmp_png, cache_png_path)
             atomic_write_text(cache_meta_path, json.dumps(meta_out, ensure_ascii=False))
             self._prune_render_cache_if_needed()
-        except Exception:
-            pass
+        except Exception as exc:
+            if os.path.exists(tmp_png):
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+            logger.warning("Render cache write failed for %s: %s", cache_png_path, exc)
 
         return {**meta_out, "png_bytes": png_bytes}
 
@@ -4222,8 +4287,8 @@ class HardwareDocsEngine:
                                         "INSERT INTO pages_vec (doc_id, page, device, category, doc_type, embedding) VALUES (?, ?, ?, ?, ?, ?)",
                                         (doc_id, int(br["page"]), target_dev, new_category, doc["doc_type"], br["embedding"]),
                                     )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Failed updating pages_vec during reclassify for %s: %s", doc_id, exc)
                 con.commit()
             finally:
                 con.close()

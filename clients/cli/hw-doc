@@ -3,7 +3,8 @@ set -euo pipefail
 
 # hw-doc v2.0 — CLI for hw-docs-mcp (macOS / Linux, Bash 3.2+ compatible)
 # Configure server via -u/--url, HW_DOCS_URL, or comma-separated HW_DOCS_URLS.
-# Configure optional Bearer token via -t/--token, HW_DOCS_TOKEN, or MCP_AUTH_TOKEN.
+# Configure optional Bearer token via -t/--token, HW_DOCS_TOKEN, MCP_AUTH_TOKEN,
+# or ~/.config/fnos-tools/tokens.env (MCP_AUTH_TOKEN=...).
 # Default fallback: http://127.0.0.1:8091
 
 BASE_URL="${HW_DOCS_URL:-}"
@@ -40,7 +41,7 @@ Commands:
 Environment:
   HW_DOCS_URL    Single server URL (default: http://127.0.0.1:8091)
   HW_DOCS_URLS   Comma-separated failover URLs (e.g. http://host1:8091,http://host2:8091)
-  HW_DOCS_TOKEN  Optional Bearer token (falls back to MCP_AUTH_TOKEN if set)
+  HW_DOCS_TOKEN  Optional Bearer token (falls back to MCP_AUTH_TOKEN, then ~/.config/fnos-tools/tokens.env)
 
 Examples:
   export HW_DOCS_URL="http://127.0.0.1:8091"
@@ -80,6 +81,39 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+read_token_file() {
+  local key="$1"
+  local tok_file="${HOME}/.config/fnos-tools/tokens.env"
+  [[ -r "$tok_file" ]] || return 0
+  python3 - "$tok_file" "$key" <<'PY'
+import sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                print(v, end="")
+                break
+except OSError:
+    pass
+PY
+}
+
+if [[ -z "$AUTH_TOKEN" ]]; then
+  AUTH_TOKEN="$(read_token_file "MCP_AUTH_TOKEN")"
+fi
 
 CURL_AUTH=()
 if [[ -n "$AUTH_TOKEN" ]]; then

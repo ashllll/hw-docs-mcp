@@ -6,7 +6,8 @@
     Parses raw $args directly without CmdletBinding so short flags (-d, -p, -r, -c, -n, -l, -q)
     never collide with PowerShell CommonParameters (-Debug, -PipelineVariable, etc.).
     Configure server via -u/--url, $env:HW_DOCS_URL, or comma-separated $env:HW_DOCS_URLS.
-    Configure optional Bearer token via -t/--token, $env:HW_DOCS_TOKEN, or $env:MCP_AUTH_TOKEN.
+    Configure optional Bearer token via -t/--token, $env:HW_DOCS_TOKEN, $env:MCP_AUTH_TOKEN,
+    or ~/.config/fnos-tools/tokens.env (MCP_AUTH_TOKEN=...).
     Default fallback: http://127.0.0.1:8091
 #>
 
@@ -43,7 +44,7 @@ Commands:
 Environment:
   HW_DOCS_URL    Single server URL (default: http://127.0.0.1:8091)
   HW_DOCS_URLS   Comma-separated failover URLs (e.g. http://host1:8091,http://host2:8091)
-  HW_DOCS_TOKEN  Optional Bearer token (falls back to MCP_AUTH_TOKEN if set)
+  HW_DOCS_TOKEN  Optional Bearer token (falls back to MCP_AUTH_TOKEN, then ~/.config/fnos-tools/tokens.env)
 "@
 }
 
@@ -84,10 +85,37 @@ while ($argList.Count -gt 0) {
     }
 }
 
+function Read-TokenFile([string]$Key) {
+    $tokFile = Join-Path $HOME ".config/fnos-tools/tokens.env"
+    if (-not (Test-Path -LiteralPath $tokFile -PathType Leaf)) {
+        return ""
+    }
+    try {
+        foreach ($raw in (Get-Content -LiteralPath $tokFile -Encoding UTF8 -ErrorAction Stop)) {
+            $line = $raw.Trim()
+            if (-not $line -or $line.StartsWith("#")) { continue }
+            if ($line.StartsWith("export ")) { $line = $line.Substring(7).Trim() }
+            $eq = $line.IndexOf("=")
+            if ($eq -lt 1) { continue }
+            $k = $line.Substring(0, $eq).Trim()
+            if ($k -eq $Key) {
+                $v = $line.Substring($eq + 1).Trim()
+                if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+                    $v = $v.Substring(1, $v.Length - 2)
+                }
+                return $v
+            }
+        }
+    } catch {
+        return ""
+    }
+    return ""
+}
+
 if ($AuthToken -and $AuthToken.Trim()) {
     $AuthToken = $AuthToken.Trim()
 } else {
-    $AuthToken = ""
+    $AuthToken = (Read-TokenFile "MCP_AUTH_TOKEN").Trim()
 }
 
 function Invoke-HwDocsJson {

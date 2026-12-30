@@ -43,6 +43,9 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 # Security & DNS-rebinding guards (optional, off by default for zero-friction LAN usage)
 MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "").strip()
 PROTECT_REST_MUTATIONS = os.environ.get("PROTECT_REST_MUTATIONS", "0").strip().lower() in {"1", "true", "yes", "on"}
+ALLOW_ANONYMOUS_MCP_READS = os.environ.get("ALLOW_ANONYMOUS_MCP_READS", "0").strip().lower() in {"1", "true", "yes", "on"}
+MAX_UPLOAD_MB = max(1, int(os.environ.get("MAX_UPLOAD_MB", "100")))
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MCP_ALLOWED_HOSTS = {
     h.strip().lower() for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
 }
@@ -352,6 +355,8 @@ def api_doc_region_png(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except TimeoutError as e:
+        raise HTTPException(status_code=503, detail=str(e))
     if not res:
         raise HTTPException(status_code=404, detail="Region render unavailable for document/page")
     return Response(
@@ -395,12 +400,35 @@ async def api_upload(
         while os.path.exists(dest):
             dest = os.path.join(staging_dir, f"{base}_{idx}{ext}")
             idx += 1
-        data = await uf.read()
-        if not data:
+        written = 0
+        try:
+            with open(dest, "wb") as f:
+                while True:
+                    chunk = await uf.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Upload exceeds limit of {MAX_UPLOAD_MB} MB",
+                        )
+                    f.write(chunk)
+        except BaseException:
+            if os.path.exists(dest):
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+            raise
+        if written == 0:
+            if os.path.exists(dest):
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
             all_results.append({"status": "skipped", "orig_filename": orig_name, "reason": "empty file"})
             continue
-        with open(dest, "wb") as f:
-            f.write(data)
         try:
             res = await asyncio.to_thread(
                 engine.ingest_file,
@@ -674,7 +702,7 @@ def _rpc_err(req_id: Any, code: int, message: str) -> JSONResponse:
 
 @app.get("/mcp")
 def mcp_info(request: Request):
-    denied = _verify_security_guards(request, require_token=True)
+    denied = _verify_security_guards(request, require_token=(not ALLOW_ANONYMOUS_MCP_READS))
     if denied:
         return denied
     return {
@@ -689,7 +717,7 @@ def mcp_info(request: Request):
 
 @app.post("/mcp")
 async def mcp_endpoint(request: Request):
-    denied = _verify_security_guards(request, require_token=True)
+    denied = _verify_security_guards(request, require_token=(not ALLOW_ANONYMOUS_MCP_READS))
     if denied:
         return denied
 
@@ -935,6 +963,9 @@ async def mcp_endpoint(request: Request):
                 return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
 
             if name == "hw_ingest":
+                denied = _verify_security_guards(request, require_token=True)
+                if denied:
+                    return denied
                 rescan = bool(args.get("rescan_all", True))
                 data = await asyncio.to_thread(engine.sync_all, rescan)
                 return _rpc_ok(req_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False})
