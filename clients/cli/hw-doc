@@ -82,11 +82,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-read_token_file() {
-  local key="$1"
-  local tok_file="${HOME}/.config/fnos-tools/tokens.env"
-  [[ -r "$tok_file" ]] || return 0
-  python3 - "$tok_file" "$key" <<'PY'
+read_env_file() {
+  local file="$1" key="$2"
+  [[ -r "$file" ]] || return 0
+  python3 - "$file" "$key" <<'PY'
 import sys
 path, key = sys.argv[1], sys.argv[2]
 try:
@@ -111,14 +110,50 @@ except OSError:
 PY
 }
 
+read_token_file() {
+  read_env_file "${HOME}/.config/fnos-tools/tokens.env" "$1"
+}
+
+ENDPOINTS_FILE="${HOME}/.config/fnos-tools/endpoints.env"
+if [[ -z "$BASE_URL" && -z "$URLS_CSV" ]]; then
+  URLS_CSV="$(read_env_file "$ENDPOINTS_FILE" "HW_DOCS_URLS")"
+  if [[ -z "$URLS_CSV" ]]; then
+    BASE_URL="$(read_env_file "$ENDPOINTS_FILE" "HW_DOCS_URL")"
+  fi
+fi
+
 if [[ -z "$AUTH_TOKEN" ]]; then
   AUTH_TOKEN="$(read_token_file "MCP_AUTH_TOKEN")"
 fi
 
+ALLOW_PLAINTEXT_LAN="$(read_env_file "$ENDPOINTS_FILE" "FNOS_ALLOW_PLAINTEXT_LAN")"
+AUTH_CFG=""
+cleanup_auth_cfg() {
+  [[ -n "$AUTH_CFG" && -f "$AUTH_CFG" ]] && rm -f "$AUTH_CFG"
+}
+trap cleanup_auth_cfg EXIT
+
 CURL_AUTH=()
 if [[ -n "$AUTH_TOKEN" ]]; then
-  CURL_AUTH=(-H "Authorization: Bearer $AUTH_TOKEN")
+  case "$AUTH_TOKEN" in
+    *$'\r'*|*$'\n'*) die "Invalid Bearer token: contains CR/LF control characters" ;;
+  esac
+  AUTH_CFG="$(umask 077; mktemp)"
+  chmod 600 "$AUTH_CFG"
+  ESC_TOK="${AUTH_TOKEN//\\/\\\\}"
+  ESC_TOK="${ESC_TOK//\"/\\\"}"
+  printf 'header = "Authorization: Bearer %s"\n' "$ESC_TOK" > "$AUTH_CFG"
+  CURL_AUTH=(-K "$AUTH_CFG")
 fi
+
+warn_plaintext_token() {
+  local url="$1"
+  [[ -n "$AUTH_TOKEN" ]] || return 0
+  [[ "${FNOS_ALLOW_PLAINTEXT_LAN:-${ALLOW_PLAINTEXT_LAN:-0}}" == "1" ]] && return 0
+  if [[ "$url" == http://* && "$url" != http://127.0.0.1* && "$url" != http://localhost* && "$url" != http://\[::1\]* ]]; then
+    echo "Warning: sending Bearer token over plaintext HTTP to ${url} (set FNOS_ALLOW_PLAINTEXT_LAN=1 in endpoints.env to silence)." >&2
+  fi
+}
 
 detect_url() {
   if [[ -n "$BASE_URL" ]]; then
@@ -141,7 +176,8 @@ detect_url() {
   fi
 
   for u in ${candidates[@]+"${candidates[@]}"}; do
-    if curl -fsS --connect-timeout 1 --max-time 2 ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "$u/health" >/dev/null 2>&1; then
+    if curl -fsS --connect-timeout 1 --max-time 2 "$u/health" >/dev/null 2>&1; then
+      warn_plaintext_token "$u"
       echo "$u"
       return 0
     fi

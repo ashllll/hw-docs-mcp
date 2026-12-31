@@ -1080,6 +1080,37 @@ def get_svd_parser_name() -> str:
     return "builtin-xml"
 
 
+def _reject_xml_dtd_or_entities(path: str) -> None:
+    """Stream-scan the full XML/SVD file with expat and reject any DTD/entity declaration (HD-05/HD-R2-01)."""
+    import xml.parsers.expat
+
+    parser = xml.parsers.expat.ParserCreate()
+
+    def _reject(*_args, **_kwargs) -> None:
+        raise ValueError("Rejected XML/SVD file containing DTD or ENTITY declaration")
+
+    parser.StartDoctypeDeclHandler = _reject
+    parser.EntityDeclHandler = _reject
+    parser.ElementDeclHandler = _reject
+    parser.AttlistDeclHandler = _reject
+    parser.NotationDeclHandler = _reject
+    parser.ExternalEntityRefHandler = _reject
+
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            try:
+                parser.Parse(chunk, False)
+            except xml.parsers.expat.ExpatError as exc:
+                raise ValueError("Malformed XML/SVD file") from exc
+        try:
+            parser.Parse(b"", True)
+        except xml.parsers.expat.ExpatError as exc:
+            raise ValueError("Malformed XML/SVD file") from exc
+
+
 def parse_cmsis_svd_file(path: str) -> tuple[str, list[dict[str, Any]], str]:
     """
     Parse ARM CMSIS-SVD (.svd) into structured registers + Markdown peripheral pages.
@@ -1089,6 +1120,7 @@ def parse_cmsis_svd_file(path: str) -> tuple[str, list[dict[str, Any]], str]:
       3) Built-in zero-dependency XML fallback (derivedFrom + dim arrays + bitfields)
     Returns: (device_name, register_records, markdown_representation)
     """
+    _reject_xml_dtd_or_entities(path)
     registers: list[dict[str, Any]] = []
     chip_name = ""
 
@@ -1765,22 +1797,19 @@ class HardwareDocsEngine:
         con.execute("PRAGMA synchronous=NORMAL;")
         con.execute("PRAGMA temp_store=MEMORY;")
 
-        # Load optional native extensions (`wangfenjin/simple` & `sqlite-vec`) when available
-        if hasattr(con, "enable_load_extension"):
+        # Load optional native extensions only when probed available in _init_db() (HD-06)
+        want_simple = getattr(self, "_simple_ext_loadable", None)
+        want_vec = getattr(self, "_vec_ext_loadable", None)
+        if (want_simple is True or want_vec is True) and hasattr(con, "enable_load_extension"):
             try:
                 con.enable_load_extension(True)
-                if USE_SIMPLE_TOKENIZER and SIMPLE_EXT_PATH:
-                    so_candidates = [SIMPLE_EXT_PATH, f"{SIMPLE_EXT_PATH}.so", f"{SIMPLE_EXT_PATH}.dylib"]
-                    if any(os.path.exists(p) for p in so_candidates):
-                        try:
-                            con.load_extension(SIMPLE_EXT_PATH, "sqlite3_simple_init")
-                        except Exception:
-                            con.load_extension(SIMPLE_EXT_PATH)
-                        con.execute("SELECT simple_query('测试')").fetchone()
-                        self._simple_fts_available = True
-                if sqlite_vec is not None:
+                if want_simple is True and SIMPLE_EXT_PATH:
+                    try:
+                        con.load_extension(SIMPLE_EXT_PATH, "sqlite3_simple_init")
+                    except Exception:
+                        con.load_extension(SIMPLE_EXT_PATH)
+                if want_vec is True and sqlite_vec is not None:
                     sqlite_vec.load(con)
-                    self._sqlite_vec_available = True
             except Exception as exc:
                 logger.warning("Optional SQLite extension load failed: %s", exc)
             finally:
@@ -1790,6 +1819,43 @@ class HardwareDocsEngine:
                     pass
         return con
 
+    def _probe_sqlite_extensions_locked(self) -> None:
+        self._simple_ext_loadable = False
+        self._vec_ext_loadable = False
+        self._simple_fts_available = False
+        self._sqlite_vec_available = False
+        con = sqlite3.connect(":memory:")
+        try:
+            if not hasattr(con, "enable_load_extension"):
+                return
+            con.enable_load_extension(True)
+            if USE_SIMPLE_TOKENIZER and SIMPLE_EXT_PATH:
+                so_candidates = [SIMPLE_EXT_PATH, f"{SIMPLE_EXT_PATH}.so", f"{SIMPLE_EXT_PATH}.dylib"]
+                if any(os.path.exists(p) for p in so_candidates):
+                    try:
+                        try:
+                            con.load_extension(SIMPLE_EXT_PATH, "sqlite3_simple_init")
+                        except Exception:
+                            con.load_extension(SIMPLE_EXT_PATH)
+                        con.execute("SELECT simple_query('测试')").fetchone()
+                        self._simple_ext_loadable = True
+                        self._simple_fts_available = True
+                    except Exception as exc:
+                        logger.warning("Optional simple FTS extension unavailable: %s", exc)
+            if sqlite_vec is not None:
+                try:
+                    sqlite_vec.load(con)
+                    self._vec_ext_loadable = True
+                    self._sqlite_vec_available = True
+                except Exception as exc:
+                    logger.warning("Optional sqlite-vec extension unavailable: %s", exc)
+        finally:
+            try:
+                con.enable_load_extension(False)
+            except Exception:
+                pass
+            con.close()
+
     def _fts_tokenize_clause(self) -> str:
         if self._simple_fts_available:
             return "tokenize='simple'"
@@ -1797,6 +1863,7 @@ class HardwareDocsEngine:
 
     def _init_db(self) -> None:
         with self._lock:
+            self._probe_sqlite_extensions_locked()
             con = self._conn()
             try:
                 con.execute("PRAGMA journal_mode=WAL;")

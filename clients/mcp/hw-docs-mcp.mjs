@@ -74,14 +74,13 @@ async function probeBase(force = false) {
   }
   inflightProbe = (async () => {
     for (const base of CANDIDATE_BASES) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1800);
       try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 1800);
         const res = await fetch(`${base}/health`, {
           headers: buildHeaders(),
           signal: ctrl.signal,
         });
-        clearTimeout(t);
         if (res.ok) {
           activeBase = base;
           lastProbeMs = Date.now();
@@ -89,6 +88,8 @@ async function probeBase(force = false) {
         }
       } catch {
         // try next candidate
+      } finally {
+        clearTimeout(t);
       }
     }
     throw new Error(
@@ -143,6 +144,10 @@ async function forwardMcp(msg) {
   try {
     return await postTo(base);
   } catch (firstErr) {
+    // Do NOT fail over and replay Bearer tokens to alternate hosts on auth rejections (HD-07)
+    if (firstErr?.status === 401 || firstErr?.status === 403) {
+      throw firstErr;
+    }
     try {
       const fallback = await probeBase(true);
       if (fallback !== base) {

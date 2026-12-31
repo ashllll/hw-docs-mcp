@@ -42,7 +42,13 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 # Security & DNS-rebinding guards (optional, off by default for zero-friction LAN usage)
 MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "").strip()
-PROTECT_REST_MUTATIONS = os.environ.get("PROTECT_REST_MUTATIONS", "0").strip().lower() in {"1", "true", "yes", "on"}
+_raw_protect_rest = os.environ.get("PROTECT_REST_MUTATIONS", "").strip().lower()
+if _raw_protect_rest == "":
+    # Default ON whenever MCP_AUTH_TOKEN is configured (HD-01 fail-closed default)
+    PROTECT_REST_MUTATIONS = bool(MCP_AUTH_TOKEN)
+else:
+    PROTECT_REST_MUTATIONS = _raw_protect_rest in {"1", "true", "yes", "on"}
+TRUST_PROXY_HEADERS = os.environ.get("TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes", "on"}
 ALLOW_ANONYMOUS_MCP_READS = os.environ.get("ALLOW_ANONYMOUS_MCP_READS", "0").strip().lower() in {"1", "true", "yes", "on"}
 MAX_UPLOAD_MB = max(1, int(os.environ.get("MAX_UPLOAD_MB", "100")))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
@@ -143,10 +149,11 @@ app = FastAPI(title="HW-Docs Hardware Library & MCP Server", version="2.0.0", li
 def _base_url(request: Request) -> str:
     if PUBLIC_BASE_URL:
         return PUBLIC_BASE_URL
-    fwd_host = request.headers.get("x-forwarded-host")
-    if fwd_host:
-        fwd_proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-        return f"{fwd_proto}://{fwd_host}".rstrip("/")
+    if TRUST_PROXY_HEADERS:
+        fwd_host = request.headers.get("x-forwarded-host")
+        if fwd_host:
+            fwd_proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+            return f"{fwd_proto}://{fwd_host}".rstrip("/")
     return str(request.base_url).rstrip("/")
 
 
@@ -156,8 +163,8 @@ def _verify_security_guards(request: Request, require_token: bool = False) -> Re
         raw_host = (request.headers.get("host") or "").strip()
         parsed_host = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").strip().lower()
         allowed_hosts = MCP_ALLOWED_HOSTS | {"127.0.0.1", "localhost", "::1", "testserver"}
-        if parsed_host and parsed_host not in allowed_hosts:
-            return JSONResponse({"error": f"Disallowed Host header '{parsed_host}'"}, status_code=403)
+        if not parsed_host or parsed_host not in allowed_hosts:
+            return JSONResponse({"error": f"Disallowed Host header '{parsed_host or '<empty>'}'"}, status_code=403)
 
     if MCP_ALLOWED_ORIGINS:
         origin = (request.headers.get("origin") or "").strip().lower().rstrip("/")
@@ -393,7 +400,10 @@ async def api_upload(
     os.makedirs(staging_dir, exist_ok=True)
     all_results = []
     for uf in uploads:
-        orig_name = os.path.basename(uf.filename or "upload.bin")
+        raw_name = (uf.filename or "upload.bin").replace("\\", "/")
+        orig_name = os.path.basename(raw_name).strip()
+        if not orig_name or orig_name in {".", ".."}:
+            orig_name = "upload.bin"
         dest = os.path.join(staging_dir, orig_name)
         idx = 2
         base, ext = os.path.splitext(orig_name)

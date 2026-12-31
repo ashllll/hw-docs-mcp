@@ -105,7 +105,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="header-right">
     <span class="pill" id="capPill">检测能力中…</span>
     <span id="stats" class="muted">加载中…</span>
-    <input type="password" id="tokenInput" class="token-input" placeholder="Bearer Token (可选)" title="如后端配置了 MCP_AUTH_TOKEN + PROTECT_REST_MUTATIONS=1，请在此填入" />
+    <input type="password" id="tokenInput" class="token-input" placeholder="Bearer Token (可选)" title="如后端配置了 MCP_AUTH_TOKEN（默认同时保护写接口；仅显式设 PROTECT_REST_MUTATIONS=0 可关闭），请在此填入" />
   </div>
 </header>
 
@@ -190,8 +190,12 @@ let currentDevice = null;
 let currentView = { docId: null, page: 1, isImage: false };
 
 const tokenInput = $('#tokenInput');
-tokenInput.value = localStorage.getItem('hw_docs_token') || '';
-tokenInput.addEventListener('change', () => localStorage.setItem('hw_docs_token', tokenInput.value.trim()));
+tokenInput.value = sessionStorage.getItem('hw_docs_token') || '';
+tokenInput.addEventListener('change', () => {
+  const v = tokenInput.value.trim();
+  if (v) sessionStorage.setItem('hw_docs_token', v);
+  else sessionStorage.removeItem('hw_docs_token');
+});
 
 function authHeaders(extra = {}) {
   const tok = tokenInput.value.trim();
